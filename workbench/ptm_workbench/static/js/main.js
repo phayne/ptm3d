@@ -1,6 +1,7 @@
 // Page entry: token, theme, routing between the Runs page (#/) and a Run page (#/run/<id>).
 
 import { api, takeTokenFromUrl } from './api.js';
+import { startDiagnostics } from './diagnostics.js';
 import { webgl2Available } from './renderer.js';
 import { RunViewer } from './viewer.js';
 import { CompareViewer } from './compare.js';
@@ -256,6 +257,7 @@ function start() {
   }
   window.addEventListener('hashchange', route);
   route();
+  startDiagnostics(() => viewer);
 }
 
 start();

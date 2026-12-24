@@ -6,7 +6,9 @@ The page learns the token from the URL printed at launch. Requests whose
 ``Host`` header is not this server's loopback address, or whose ``Origin``
 header names another site, are refused, so a web page open in the same
 browser cannot read the run data. GET and HEAD read; the only POST requests
-are the two exports, which write into a folder outside the served folder
+are the page's diagnostics record (:mod:`ptm_workbench.diagnostics`), which
+goes to standard error and, if the server was given one, a local session
+log, and the two exports, which write into a folder outside the served folder
 (:mod:`ptm_workbench.actions`). Run folders are never written to.
 
 Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
@@ -40,6 +42,8 @@ Endpoints (JSON unless marked binary, formats in :mod:`ptm_workbench.formats`)::
     GET /api/export/capabilities                  which exports this server can write
     POST /api/export/figure, /api/export/animation  start an export (JSON body), 202 + job
     GET /api/jobs, /api/job/<n>                   state, files and provenance of exports
+    POST /api/diagnostics                         display, browser, GPU and frame times of
+                                                  the page (JSON body)
 
 Errors are JSON ``{"error": "<message>"}`` with no absolute path in the text.
 """
@@ -62,7 +66,7 @@ import numpy as np
 
 from ptm import runs
 
-from . import __version__, actions, formats
+from . import __version__, actions, diagnostics, formats
 from .library import Library, scrub_paths
 
 __all__ = ["STATIC_DIR", "TOKEN_HEADER", "WorkbenchServer"]
@@ -122,7 +126,8 @@ _ROUTES = [
     ("job", re.compile(r"^/api/job/(?P<job>[0-9]+)$")),
 ]
 
-_POST_ROUTES = [("export", re.compile(r"^/api/export/(?P<kind>figure|animation)$"))]
+_POST_ROUTES = [("diagnostics", re.compile(r"^/api/diagnostics$")),
+                ("export", re.compile(r"^/api/export/(?P<kind>figure|animation)$"))]
 
 
 class HTTPError(Exception):
@@ -145,6 +150,8 @@ class WorkbenchServer(ThreadingHTTPServer):
         TCP port, 0 for any free port. Default 0.
     token : str, optional
         Access token. Default a new random token.
+    session_log : diagnostics.SessionLog, optional
+        Where the page's diagnostics records go. Default standard error only.
     """
 
     daemon_threads = True
@@ -152,9 +159,11 @@ class WorkbenchServer(ThreadingHTTPServer):
     #: Print one line per failed request on standard error.
     log_failures = True
 
-    def __init__(self, library: Library, port: int = 0, token: Optional[str] = None):
+    def __init__(self, library: Library, port: int = 0, token: Optional[str] = None,
+                 session_log: Optional[diagnostics.SessionLog] = None):
         super().__init__(("127.0.0.1", int(port)), Handler)
         self.library = library
+        self.session_log = session_log or diagnostics.SessionLog()
         self.token = token or secrets.token_urlsafe(32)
         self.port = int(self.server_address[1])
         self.allowed_hosts = {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
@@ -261,45 +270,73 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._started = False
         self._error(405, f"{self.command} is not served. The workbench API reads runs; "
-                         f"only the exports are POST requests.")
+                         f"the only POST requests are the page's diagnostics record and the exports.")
 
     do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _refuse_method
 
     def do_POST(self) -> None:  # noqa: N802
-        """Start an export. Any other POST is refused as before."""
+        """Take a diagnostics record or start an export. Any other POST is refused as before."""
         self._started = False
         path = unquote(urlsplit(self.path).path)
-        match = None
-        for _, pattern in _POST_ROUTES:
+        name = match = None
+        for route, pattern in _POST_ROUTES:
             match = pattern.match(path)
             if match:
+                name = route
                 break
         if match is None:
             return self._refuse_method()
         try:
             self._check_access(True)
-            if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
-                self.close_connection = True
-                raise HTTPError(415, "An export request must be sent as application/json.")
-            try:
-                length = int(self.headers.get("Content-Length", ""))
-            except ValueError:
-                self.close_connection = True
-                raise HTTPError(411, "An export request needs a Content-Length.") from None
-            if not 0 < length <= MAX_BODY:
-                self.close_connection = True
-                raise HTTPError(413, f"An export request is 1 to {MAX_BODY} bytes, got {length}.")
-            try:
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HTTPError(400, f"The request body is not JSON: {exc}") from None
-            self._export(match.group("kind"), body)
+            if name == "diagnostics":
+                self._diagnostics(self._read_json(diagnostics.MAX_BODY, "A diagnostics record"))
+            else:
+                self._export(match.group("kind"), self._read_json(MAX_BODY, "An export request"))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except HTTPError as exc:
             self._error(exc.status, exc.message)
         except Exception as exc:                      # noqa: BLE001
             self._error(500, f"{type(exc).__name__}: {exc}")
+
+    def _read_json(self, limit: int, what: str):
+        """Read a JSON request body of 1 to ``limit`` bytes; an unread body closes the connection."""
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            self.close_connection = True
+            raise HTTPError(415, f"{what} must be sent as application/json.")
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.close_connection = True
+            raise HTTPError(411, f"{what} needs a Content-Length.") from None
+        if not 0 < length <= limit:
+            self.close_connection = True
+            raise HTTPError(413, f"{what} is 1 to {limit} bytes, got {length}.")
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPError(400, f"The request body is not JSON: {exc}") from None
+
+    def _diagnostics(self, body) -> None:
+        try:
+            record = diagnostics.validate(body)
+        except diagnostics.DiagnosticsError as exc:
+            raise HTTPError(400, f"diagnostics record refused: {exc}") from None
+        run_name = None
+        if record["run"] is not None:
+            try:
+                run_name = self.server.library.get(record["run"]).name
+            except KeyError:
+                raise HTTPError(404, f"diagnostics record names no run of this server "
+                                     f"({record['run']})") from None
+        log = self.server.session_log
+        if not log.write(record, run_name, __version__):
+            if log.count > diagnostics.MAX_RECORDS:
+                raise HTTPError(429, f"{diagnostics.MAX_RECORDS} diagnostics records received; "
+                                     f"this server takes no more.")
+            raise HTTPError(503, "The diagnostics record was printed but could not be appended "
+                                 "to the session log; the server's standard error says why.")
+        self._json({"received": True, "session_log": log.path is not None})
 
     def _export(self, kind: str, body: dict) -> None:
         library = self.server.library

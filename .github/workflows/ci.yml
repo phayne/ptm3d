@@ -236,6 +236,11 @@ jobs:
       - name: Run-folder reader (ptm.runs)
         run: python3 src/python/tests/test_runs.py
 
+      # The page's diagnostics record (display, device pixel ratio, GPU, frame
+      # times): token and size cap, validation, standard error and session log.
+      - name: Workbench client diagnostics (workbench/ptm_workbench)
+        run: python3 workbench/tests/test_diagnostics.py
+
       # The workbench server over loopback HTTP, against run folders written
       # in a temporary directory: token, Host and Origin checks, binary
       # layouts, and values equal to ptm.runs bit for bit.
