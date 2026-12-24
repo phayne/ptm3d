@@ -95,9 +95,6 @@ public:
         nonice_endmember_map_ = map;
     }
 
-    /** True if a per-facet non-ice endmember map is set. */
-    bool hasNoniceMap() const { return !nonice_endmember_map_.empty(); }
-
     /**
      * @brief Bond albedo of one facet from its non-ice concentration.
      *

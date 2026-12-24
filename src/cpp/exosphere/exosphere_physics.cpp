@@ -1311,41 +1311,6 @@ void ExosphereModel::evolveMultipleSteps(double dt, int n_steps) {
     }
 }
 
-void ExosphereModel::solveSteadyState(int max_iterations, double tolerance) {
-    std::cout << "Solving for steady-state exosphere..." << std::endl;
-    
-    updateTransportMatrix();
-    
-    // f <- M^T f, starting from the emission flux. No source is added.
-    Eigen::VectorXd flux_current(num_faces_);
-    Eigen::VectorXd flux_next(num_faces_);
-    
-    for (size_t i = 0; i < num_faces_; ++i) {
-        flux_current(i) = state_->emission_flux[i];
-    }
-    
-    double error = 1.0;
-    int iteration = 0;
-    
-    while (iteration < max_iterations && error > tolerance) {
-        flux_next = transport_matrix_.transpose() * flux_current;
-        error = (flux_next - flux_current).norm() / flux_current.norm();
-        flux_current = flux_next;
-        iteration++;
-        
-        if (iteration % 100 == 0) {
-            std::cout << "  Iteration " << iteration << ", error = " << error << std::endl;
-        }
-    }
-    
-    for (size_t i = 0; i < num_faces_; ++i) {
-        state_->net_flux[i] = flux_current(i) - state_->emission_flux[i];
-    }
-    
-    std::cout << "Steady state " << (error <= tolerance ? "converged" : "did not converge")
-              << " after " << iteration << " iterations (error = " << error << ")" << std::endl;
-}
-
 void ExosphereModel::solveMatrixEquation(double dt) {
     updateTransportMatrix();
     
@@ -1397,50 +1362,6 @@ void ExosphereModel::solveImplicitEuler(double dt) {
     solveMatrixEquation(dt);
 }
 
-void ExosphereModel::calculateMassBalance() {
-    double total_emission = 0.0;
-    double total_deposition = 0.0;
-    double total_escape = 0.0;
-    double total_accumulated = 0.0;
-    
-    #pragma omp parallel for reduction(+:total_emission,total_deposition,total_escape,total_accumulated)
-    for (size_t i = 0; i < num_faces_; ++i) {
-        total_emission += state_->emission_flux[i] * face_areas_[i];
-        total_deposition += state_->deposition_flux[i] * face_areas_[i];
-        total_escape += state_->escape_flux[i] * face_areas_[i];
-        total_accumulated += state_->accumulated_mass[i] * face_areas_[i];
-    }
-    
-    std::cout << "\nMass Balance Summary:" << std::endl;
-    std::cout << "  Current emission rate: " << total_emission << " kg/s" << std::endl;
-    std::cout << "  Current deposition rate: " << total_deposition << " kg/s" << std::endl;
-    std::cout << "  Current escape rate: " << total_escape << " kg/s" << std::endl;
-    std::cout << "  Total accumulated mass: " << total_accumulated << " kg" << std::endl;
-    std::cout << "  Balance error: " << std::abs(total_emission - total_deposition - total_escape) 
-              << " kg/s" << std::endl;
-}
-
-void ExosphereModel::calculateLatitudinalDistribution(std::vector<double>& lat_bins,
-                                                     std::vector<double>& mass_bins,
-                                                     int n_bins) {
-    lat_bins.resize(n_bins);
-    mass_bins.resize(n_bins, 0.0);
-    
-    double lat_min = -90.0;
-    double lat_max = 90.0;
-    double dlat = (lat_max - lat_min) / n_bins;
-    
-    for (int i = 0; i < n_bins; ++i) {
-        lat_bins[i] = lat_min + (i + 0.5) * dlat;
-    }
-    
-    for (size_t i = 0; i < num_faces_; ++i) {
-        int bin = static_cast<int>((face_latitudes_[i] - lat_min) / dlat);
-        bin = std::max(0, std::min(n_bins - 1, bin));
-        mass_bins[bin] += state_->accumulated_mass[i] * face_areas_[i];
-    }
-}
-
 void ExosphereModel::exportState(const std::string& filename) const {
     std::ofstream file(filename);
     if (!file.is_open()) {
@@ -1471,87 +1392,6 @@ void ExosphereModel::exportState(const std::string& filename) const {
     
     file.close();
     std::cout << "Exosphere state exported to: " << filename << std::endl;
-}
-
-void ExosphereModel::exportTransportMatrix(const std::string& filename) const {
-    std::ofstream file(filename);
-    if (!file.is_open()) {
-        std::cerr << "Failed to open file: " << filename << std::endl;
-        return;
-    }
-    
-    file << "# Transport Matrix (sparse format)\n";
-    file << "# Row(to), Col(from), Value\n";
-    
-    int count = 0;
-    for (int k = 0; k < transport_matrix_.outerSize(); ++k) {
-        for (Eigen::SparseMatrix<double>::InnerIterator it(transport_matrix_, k); it; ++it) {
-            if (it.value() > 1e-12) {
-                file << it.row() << ", " << it.col() << ", " 
-                     << std::scientific << std::setprecision(6) << it.value() << "\n";
-                count++;
-            }
-        }
-    }
-    
-    file.close();
-    std::cout << "Transport matrix exported (" << count << " non-zeros) to: " << filename << std::endl;
-}
-
-void ExosphereModel::exportStatistics(const std::string& filename) const {
-    std::ofstream file(filename);
-    if (!file.is_open()) {
-        std::cerr << "Failed to open file: " << filename << std::endl;
-        return;
-    }
-    
-    file << "# Europa Exosphere Simulation Statistics\n";
-    file << "# Generated at simulation completion\n\n";
-    
-    file << "Global Statistics:\n";
-    file << "  Total mass sublimated: " << total_mass_sublimated_ << " kg\n";
-    file << "  Total mass deposited: " << total_mass_deposited_ << " kg\n";
-    file << "  Total mass escaped: " << total_mass_escaped_ << " kg\n";
-    file << "  Net mass change: " << (total_mass_deposited_ - total_mass_sublimated_) << " kg\n";
-    file << "  Escape fraction: " << (total_mass_escaped_ / std::max(total_mass_sublimated_, 1e-20)) << "\n\n";
-    
-    // Ice mass in three latitude zones (|lat| > 60, 30-60, < 30 deg) and the thickest face
-    double polar_mass = 0.0, equatorial_mass = 0.0, mid_lat_mass = 0.0;
-    double max_thickness = 0.0;
-    size_t max_thickness_face = 0;
-    
-    for (size_t i = 0; i < num_faces_; ++i) {
-        double lat = face_latitudes_[i];
-        double mass = state_->accumulated_mass[i] * face_areas_[i];
-        
-        if (std::abs(lat) > 60.0) {
-            polar_mass += mass;
-        } else if (std::abs(lat) < 30.0) {
-            equatorial_mass += mass;
-        } else {
-            mid_lat_mass += mass;
-        }
-        
-        if (state_->ice_thickness[i] > max_thickness) {
-            max_thickness = state_->ice_thickness[i];
-            max_thickness_face = i;
-        }
-    }
-    
-    file << "Regional Distribution:\n";
-    file << "  Polar mass (|lat| > 60°): " << polar_mass << " kg\n";
-    file << "  Mid-latitude mass (30° < |lat| < 60°): " << mid_lat_mass << " kg\n";
-    file << "  Equatorial mass (|lat| < 30°): " << equatorial_mass << " kg\n";
-    file << "  Polar/Equatorial ratio: " << (polar_mass / std::max(equatorial_mass, 1e-20)) << "\n\n";
-    
-    file << "Ice Thickness:\n";
-    file << "  Maximum thickness: " << max_thickness << " m\n";
-    file << "  Location: face " << max_thickness_face 
-         << " (lat=" << face_latitudes_[max_thickness_face] 
-         << "°, lon=" << face_longitudes_[max_thickness_face] << "°)\n";
-    
-    file.close();
-    std::cout << "Statistics exported to: " << filename << std::endl;
 }
 
 Eigen::SparseMatrix<double> BallisticTransport::buildTransportMatrix(
