@@ -5791,11 +5791,11 @@ bool runThermalModelsForAllFaces(
                       << " (faces " << start_face << " to " << (end_face - 1) << ")" << std::endl;
         }
         
-        // A facet that throws keeps the 50 K placeholder, and the driver returns false
+        // A facet that throws keeps NaN (missing), and the driver returns false
         std::vector<std::vector<double>> chunk_results(chunk_size);
         
         for (size_t i = 0; i < chunk_size; i++) {
-            chunk_results[i].resize(total_time_steps, 50.0);
+            chunk_results[i].resize(total_time_steps, std::numeric_limits<double>::quiet_NaN());
         }
         
         #pragma omp parallel for schedule(dynamic, 1) num_threads(thermal_threads)
@@ -16803,14 +16803,56 @@ struct FilteredData {
 };
 
 /**
+ * @brief Check that every face has a surface temperature at every step of a window.
+ *
+ * A series shorter than the window, or a value that is not finite or not above
+ * 0 K, is a temperature the thermal solve did not produce. No product may show
+ * a substitute for it, so the caller stops the run.
+ *
+ * @param temps  Surface temperature [face][absolute step] [K]
+ * @param first  First absolute step of the window
+ * @param end    One past the last absolute step of the window
+ * @param what   Products that read the window, for the message
+ * @return false, with a message naming the first missing value, if any is missing.
+ */
+static bool temperatureWindowComplete(const std::vector<std::vector<double>>& temps,
+                                      int first, int end, const std::string& what) {
+    size_t short_faces = 0, bad_values = 0;
+    long long first_face = -1;
+    int first_step = -1;
+    for (size_t f = 0; f < temps.size(); ++f) {
+        const auto& T = temps[f];
+        if (static_cast<int>(T.size()) < end) {
+            ++short_faces;
+            if (first_face < 0) { first_face = static_cast<long long>(f); first_step = static_cast<int>(T.size()); }
+        }
+        const int stop = std::min(end, static_cast<int>(T.size()));
+        for (int t = std::max(first, 0); t < stop; ++t) {
+            if (!(std::isfinite(T[t]) && T[t] > 0.0)) {
+                ++bad_values;
+                if (first_face < 0) { first_face = static_cast<long long>(f); first_step = t; }
+            }
+        }
+    }
+    if (short_faces == 0 && bad_values == 0) return true;
+    std::cerr << "ERROR: the surface temperatures needed for " << what << " (steps " << first
+              << " to " << end - 1 << ") are incomplete: " << short_faces
+              << " face(s) have a series that ends early and " << bad_values
+              << " value(s) are not finite or not above 0 K. The first is face " << first_face
+              << " at step " << first_step << ". No product is written with a substitute "
+                 "temperature, so the run stops." << std::endl;
+    return false;
+}
+
+/**
  * @brief Cut the equilibration steps off the full-run arrays.
  *
  * Copies steps [skip_equil_steps, skip_equil_steps + output_time_steps),
  * clipped to total_time_steps, into new face-major arrays. A component array
  * may be empty (freed to save memory), and then reads as 0. Illumination is
  * rebuilt as direct + reflected where its array is empty, or where it is 0 and
- * a component is positive. Temperatures missing from temps_full are filled
- * with 50 K.
+ * a component is positive. A temperature missing from temps_full is NaN. The
+ * caller checks the window with temperatureWindowComplete() first.
  *
  * @param illum_full        Illumination (direct + reflected), face-major [W m^-2]
  * @param direct_full       Direct solar flux, face-major [W m^-2]
@@ -16907,7 +16949,7 @@ static FilteredData filterFaceMajorStable(
     for (size_t f = 0; f < face_count; ++f) {
         if (f >= temps_full.size()) continue;
         const auto& src = temps_full[f];
-        std::vector<double> dst(filtered_steps, 50.0);
+        std::vector<double> dst(filtered_steps, std::numeric_limits<double>::quiet_NaN());
         for (int ot = 0; ot < filtered_steps; ++ot) {
             int st = start + ot;
             if (st < static_cast<int>(src.size()))
@@ -18258,16 +18300,17 @@ bool exportDataAsBinary(
                     static_cast<float>(primary_ir_values[idx]) : 0.0f;
             }
         }
-        // Temperatures: 50 K where the value is missing or outside (0, 10000) K
+        // Temperatures. A missing value, or one that is not finite or not above
+        // 0 K, fails the frame: no substitute is written.
+        size_t bad_temps = 0;
         if (!surface_temps.empty()) {
-            #pragma omp parallel for schedule(static)
+            #pragma omp parallel for schedule(static) reduction(+:bad_temps)
             for (size_t f=0; f<F; ++f) {
-                float v=50.0f;
-                if (f<surface_temps.size() && t < static_cast<int>(surface_temps[f].size())) {
-                    double tv=surface_temps[f][t];
-                    if (std::isfinite(tv) && tv>0.0 && tv<10000.0) v = static_cast<float>(tv);
-                }
-                bTemp[f]=v;
+                double tv = std::numeric_limits<double>::quiet_NaN();
+                if (f<surface_temps.size() && t < static_cast<int>(surface_temps[f].size()))
+                    tv = surface_temps[f][t];
+                if (!(std::isfinite(tv) && tv > 0.0)) ++bad_temps;
+                bTemp[f] = static_cast<float>(tv);
             }
         }
 
@@ -18283,7 +18326,15 @@ bool exportDataAsBinary(
         if (!direct_solar_values.empty())      ok &= writeComp("direct_solar", bDirect);
         if (!primary_reflected_values.empty()) ok &= writeComp("primary_reflected", bRefl);
         if (!primary_ir_values.empty())        ok &= writeComp("primary_ir", bIR);
-        if (!surface_temps.empty())            ok &= writeComp("temperature", bTemp);
+        if (!surface_temps.empty()) {
+            if (bad_temps > 0) {
+                cerr << "\n[exportDataAsBinary] ERROR: frame " << t << " has " << bad_temps
+                     << " missing or invalid temperature(s); temperature frame not written\n";
+                ok = false;
+            } else {
+                ok &= writeComp("temperature", bTemp);
+            }
+        }
 
         if (ok) ++success_steps; else { ++fail_steps; cerr << "\n[exportDataAsBinary] timestep " << t << " write failure\n"; }
     }
@@ -28190,6 +28241,27 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Every face must have a temperature at every step the frames and the
+        // statistics read
+        if (run_thermal_mesh && !surface_temps.empty()) {
+            if (equilibration_steps + time_steps > total_time_steps) {
+                std::cerr << "ERROR: the output frames need steps " << equilibration_steps
+                          << " to " << equilibration_steps + time_steps - 1
+                          << ", but the run has " << total_time_steps
+                          << " steps. Stopping." << std::endl;
+                return 1;
+            }
+            if (!temperatureWindowComplete(surface_temps, equilibration_steps,
+                                           equilibration_steps + time_steps,
+                                           "the output frames"))
+                return 1;
+            if (compute_statistics &&
+                !temperatureWindowComplete(surface_temps, stats_start_step,
+                                           std::min(stats_start_step + stats_steps, total_time_steps),
+                                           "the statistics"))
+                return 1;
+        }
+
         if (have_full_illum_arrays) {
             // Slice every array to the statistics window
             stats_fd = filterFaceMajorStable(
@@ -28449,25 +28521,32 @@ int main(int argc, char** argv) {
                         step_ok = writeComponent(primary_reflected_values, "primary_reflected", "primary_reflected") && step_ok;
                         step_ok = writeComponent(primary_ir_values, "primary_ir", "primary_ir") && step_ok;
 
-                        // Temperature [K]. A value that is missing, non-finite or
-                        // outside (0, 10000) K is written as 50 K, without a message.
+                        // Temperature [K]. A missing value, or one that is not
+                        // finite or not above 0 K, fails the frame: no substitute
+                        // is written.
                         if (!surface_temps.empty()) {
-                            #pragma omp parallel for schedule(static)
+                            size_t bad_temps = 0;
+                            #pragma omp parallel for schedule(static) reduction(+:bad_temps)
                             for (size_t f = 0; f < F; ++f) {
                                 int src_t = offset + t;
-                                float v = 50.0f;
+                                double tv = std::numeric_limits<double>::quiet_NaN();
                                 if (f < surface_temps.size() &&
-                                    src_t < static_cast<int>(surface_temps[f].size())) {
-                                    double tv = surface_temps[f][src_t];
-                                    if (std::isfinite(tv) && tv > 0.0 && tv < 10000.0)
-                                        v = static_cast<float>(tv);
-                                }
-                                buf[f] = v;
+                                    src_t < static_cast<int>(surface_temps[f].size()))
+                                    tv = surface_temps[f][src_t];
+                                if (!(std::isfinite(tv) && tv > 0.0)) ++bad_temps;
+                                buf[f] = static_cast<float>(tv);
                             }
-                            std::ostringstream fn;
-                            fn << output_dir << "/temperature/temperature_"
-                               << ptm::frameIndexString(t, out_steps) << ".bin";
-                            step_ok = writeFrameFile(fn.str()) && step_ok;
+                            if (bad_temps > 0) {
+                                std::cerr << "\n[stride-export] ERROR: frame " << t << " has "
+                                          << bad_temps << " missing or invalid temperature(s); "
+                                             "temperature frame not written\n";
+                                step_ok = false;
+                            } else {
+                                std::ostringstream fn;
+                                fn << output_dir << "/temperature/temperature_"
+                                   << ptm::frameIndexString(t, out_steps) << ".bin";
+                                step_ok = writeFrameFile(fn.str()) && step_ok;
+                            }
                         }
 
                         if (!step_ok) ++stride_fail_steps;
@@ -28648,7 +28727,10 @@ int main(int argc, char** argv) {
         const int out_steps = time_steps;                 // output steps, as set by the filtering above
 
         if (skip_eq + out_steps > full_steps) {
-            std::cerr << "Thermal filter: equilibration + output steps exceed the full series. Output steps past the end of a face's series are set to 50 K." << std::endl;
+            std::cerr << "ERROR: the output frames need steps " << skip_eq << " to "
+                      << skip_eq + out_steps - 1 << ", but the thermal series has "
+                      << full_steps << " steps. Stopping." << std::endl;
+            return 1;
         }
 
         filtered_surface_temps.resize(face_count);
@@ -28670,11 +28752,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Output steps beyond the end of a face's series stay at 50 K
+        // The window was checked above, so every output step has a value
         #pragma omp parallel for schedule(static)
         for (size_t f = 0; f < face_count; ++f) {
             const auto& src = surface_temps[f];
-            std::vector<double> dst(out_steps, 50.0);
+            std::vector<double> dst(out_steps, std::numeric_limits<double>::quiet_NaN());
             for (int ot = 0; ot < out_steps; ++ot) {
                 int st = skip_eq + ot;
                 if (st >= 0 && st < (int)src.size()) {

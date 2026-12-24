@@ -23,6 +23,15 @@
   exit code 1. No placeholder temperature is written anywhere. Runs whose columns complete are
   unchanged.
 
+- **Temperature frames: no 50 K placeholder (exit code 1 instead):** the frame export used to
+  write 50 K wherever a surface temperature was missing, not finite or not above 0 K, and two
+  window copies filled steps past the end of a facet's series with 50 K, one of them with no
+  message. A failed GPU solve, for example, produced frames of a uniform 50 K that look like a
+  cold body. Before the frames and statistics are built, the run now checks that every facet has
+  a finite temperature above 0 K at every step they read, and stops with exit code 1, naming
+  the first missing value, if not. A window longer than the thermal series is an error. Runs
+  with complete temperatures are unchanged.
+
 - **Removed: source files and a build option that nothing builds or loads:** the adaptive
   time-stepper factory `thermal_utils.h` (it included two headers that are not in the
   repository), the H-matrix profiler `profile_hmatrix.cpp` (no target), the unused copy of the
