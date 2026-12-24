@@ -124,7 +124,8 @@ export class IceViewer extends RunViewer {
   _fillHeader(detail) {
     const s = this.summary, r = s.record, els = this.els;
     const first = detail.utc[0], last = detail.utc[detail.steps - 1];
-    const days = detail.elapsed_hours[detail.steps - 1] / 24;
+    const hours = detail.elapsed_hours;
+    const days = (hours[detail.steps - 1] - hours[0]) / 24;
     const solarDay = SOLAR_DAY_DAYS[r.body];
     const parts = [];
     this.shortWindow = false;
@@ -146,6 +147,23 @@ export class IceViewer extends RunViewer {
       parts.push(`Sublimation rates are the run's own means over its output window, ${first} to ${last} UTC, `
         + `${short(days)} days (${samples}${stepNote}). The ${s.age_gyr} Gyr retention extrapolates that mean rate, `
         + 'and the rate is exponential in temperature.');
+      // The window length is the engine's time axis (elapsed time); the UTC strings are labels.
+      // Labels that span another length are stated, not silently printed beside it.
+      const asUtc = t => Date.parse(/(Z|[+-]\d\d:?\d\d)$/.test(t) ? t : `${t}Z`);
+      const labelDays = (asUtc(last) - asUtc(first)) / 86400e3;
+      const stepDays = detail.steps > 1 ? days / (detail.steps - 1) : 0;
+      if (!Number.isFinite(labelDays)) {
+        parts.push('The UTC labels could not be read as times; the window length is from the elapsed time.');
+      } else if (Math.abs(labelDays - days) > stepDays + 1e-9) {
+        parts.push(`The UTC labels span ${short(labelDays)} days, not ${short(days)}; the window length is from the `
+          + 'elapsed time.');
+      }
+      // Sums over one sample per output step, plus the initial one, cover the window; other counts do not say which
+      // span they cover.
+      if (r.n_samples && Math.abs(Number(r.n_samples) - detail.steps) > 1) {
+        parts.push(`The record's ${r.n_samples} samples and the run's ${detail.steps} output steps differ by more than `
+          + 'one, so the span the mean rates cover is not established from the folder.');
+      }
       if (solarDay && days < solarDay) {
         this.shortWindow = true;
         parts.push(`WARNING: the window is shorter than one solar day of the ${r.body} (${solarDay} days), so these rates are `
