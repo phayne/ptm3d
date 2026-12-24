@@ -2,6 +2,10 @@
 
 The server is the workbench's, with the monitor added at ``/monitor``. It
 reads only, unless ``--allow-stop`` is given. It serves until Ctrl-C.
+
+The jobs on the hosts listed under ``remote_hosts`` in the user settings
+file are listed too, read only, over ssh in the background
+(:mod:`ptm_workbench.monitor.remote_view`); ``--no-remote`` turns that off.
 """
 
 from __future__ import annotations
@@ -35,6 +39,13 @@ def _parser() -> argparse.ArgumentParser:
                              "default: monitor.disk_floor_gib of the machine policy file")
     parser.add_argument("--policy", default=None,
                         help="machine policy file (default: ~/.ptm3d/machine_policy.yaml)")
+    parser.add_argument("--settings", default=None,
+                        help="user settings file, for the GPU status and the remote hosts "
+                             "(default: ~/.ptm3d/settings.yaml)")
+    parser.add_argument("--no-remote", action="store_true",
+                        help="do not list the jobs of the remote hosts in the settings")
+    parser.add_argument("--remote-every", type=float, default=None,
+                        help="seconds between readings of each remote host (default: 30)")
     parser.add_argument("--interval", type=float, default=2.0,
                         help="seconds between live updates (default: 2)")
     parser.add_argument("--open", action="store_true",
@@ -47,17 +58,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = _parser().parse_args(argv)
     if not args.interval > 0:
         raise SystemExit("--interval must be > 0")
+    if args.remote_every is not None and not args.remote_every > 0:
+        raise SystemExit("--remote-every must be > 0")
     _import_ptm()
     from ..library import Library
     from .server import MonitorServer
+    from ptm import remote
+
+    from .remote_view import EVERY_S, RemoteWatch
     from .state import Monitor, disk_floor
 
+    policy = Path(args.policy).expanduser() if args.policy else None
+    settings = Path(args.settings).expanduser() if args.settings else None
+    watch = None
     try:
-        floor, problems = disk_floor(args.disk_floor_gib,
-                                     Path(args.policy) if args.policy else None)
+        floor, problems = disk_floor(args.disk_floor_gib, policy)
+        if not args.no_remote:
+            entries, host_problems = remote.load_hosts(settings)
+            problems += host_problems
+            if entries:
+                watch = RemoteWatch(entries, every_s=args.remote_every or EVERY_S)
         library = Library(args.root, depth=args.depth)
         monitor = Monitor(args.root, depth=args.depth, floor=floor, library=library,
-                          allow_stop=args.allow_stop, notes=problems)
+                          allow_stop=args.allow_stop, notes=problems, policy=policy,
+                          settings=settings, remote=watch)
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
 
@@ -78,6 +102,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"PTM3D monitor: {len(snap['jobs'])} job(s) and {len(snap['campaigns'])} "
           f"campaign(s) under {monitor.root}")
     print(f"Disk floor: {floor.source}")
+    print(f"GPU jobs here: {snap['machine_policy']['gpu_jobs']} "
+          f"({snap['machine_policy']['text']})")
+    if watch is not None:
+        print(f"Remote hosts: {', '.join(h['name'] for h in snap['remote'])}, read every "
+              f"{watch.readers[0].every_s:g} s in the background (--no-remote to stop).")
+        watch.start()
     for problem in problems:
         print(f"Warning: {problem}")
     print("Read only." if not args.allow_stop else
@@ -91,6 +121,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if watch is not None:
+            watch.close()
         server.server_close()
     return 0
 
