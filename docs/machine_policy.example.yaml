@@ -1,0 +1,75 @@
+# Machine policy for GPU jobs launched through ptm.jobs (example). OPTIONAL.
+#
+# Without any policy, ptm.jobs allows GPU jobs, one at a time per machine
+# (a lock folder under ~/.ptm3d), records the engine's source (commit,
+# uncommitted changes, md5 of the binary and its libraries) in the job
+# record, and warns when that source is dirty or rebuilt. That is enough on
+# most machines.
+#
+# A machine whose cooling, other GPU tools or shared use need more can add
+# rules here. Copy this file to ~/.ptm3d/machine_policy.yaml on that machine
+# and keep only the keys it needs: a key left out is not applied. The policy
+# is local configuration; keep it out of the repository. When the file
+# exists, every key in it is enforced, and a file that cannot be read, or has
+# an unknown key or a value out of range, refuses all GPU jobs.
+#
+# User settings (~/.ptm3d/settings.yaml, also optional):
+#   require_machine_policy: false  # true: refuse GPU jobs while no policy can be read
+#   gpu:
+#     max_concurrent: 1            # GPU jobs at a time without a policy
+#
+# Check a configuration without launching anything with
+#   python3 -c "from ptm import jobs; print(jobs.gpu_admission('run.yaml'))"
+# and see what applies on this machine with
+#   python3 -c "from ptm import gpu_admission as g; print(g.machine_policy_status())"
+#
+# Temperatures here are GPU die temperatures in degrees Celsius, as the
+# monitor command reports them (hardware readings, not model output).
+
+gpu:
+  # Commands run before a GPU job starts; each must exit 0, and their output
+  # goes into the job record. {config} is replaced by the configuration path,
+  # and ~ is expanded. They decide, for example, whether the devices the
+  # configuration asks for may be used now.
+  preflight:
+    - ~/bin/check_gpu_ready.sh {config}
+
+  # Command printing the GPU die temperatures [C]: one reading per nonblank
+  # line, the temperature the last field of the line, e.g.
+  #   die 0 54.0
+  #   die 1 57.5
+  # It is run once before the launch and then every monitor_every_s seconds.
+  # Three failed readings in a row stop the job. A monitor needs stop_c.
+  monitor: ~/bin/gpu_die_temperatures.sh
+  monitor_every_s: 30
+
+  # A reading at or above stop_c stops the job's own process group (and no
+  # other process). Readings above soft_stop.above_c for soft_stop.for_s
+  # seconds also stop it. The job then ends FAILED with "temperature stop" and
+  # the reading in its completion record.
+  stop_c: 90
+  soft_stop:
+    above_c: 80
+    for_s: 120
+
+  # Least time between the end of one GPU job and the start of the next [s].
+  # The release time is recorded beside the package's GPU lock.
+  min_idle_s: 120
+
+  # A lock folder that other GPU tools on this machine take with mkdir. A GPU
+  # job is refused while it is held, or while it is stale (its owner process
+  # gone: remove it yourself), and the job takes it while it runs, so those
+  # tools are excluded in turn.
+  external_lock: /tmp/gpu_tools.lock
+
+  # A GPU job submitted without an approval note (submit(..., gpu_approval=
+  # "who approved it, and when")) is stopped after this many hours
+  # ("time stop"). With a note, which goes into the job record, it is not.
+  require_approval_over_h: 4
+
+  # true: an engine built from a checkout with uncommitted changes, from
+  # another commit, or of unknown source is refused instead of warned about.
+  refuse_dirty_engine: true
+
+  # GPU jobs at a time on this machine, in place of the user setting.
+  max_concurrent: 1

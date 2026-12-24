@@ -13,6 +13,7 @@
   <a href="#/" class="brand">PTM3D workbench</a>
   <span id="crumb" class="crumb"></span>
   <span class="spacer"></span>
+  <span id="diagnostics-note" class="muted small" hidden></span>
   <label class="toggle"><input type="checkbox" id="dark"> Dark</label>
 </header>
 <div id="alert" class="alert" role="alert" hidden></div>
@@ -23,6 +24,7 @@
     <button id="rescan" type="button">Rescan</button>
     <span id="runs-count" class="muted"></span>
   </div>
+  <p id="last-open" class="small" hidden></p>
   <table class="table">
     <thead><tr><th>Run</th><th class="num">Facets</th><th class="num">Steps</th><th>Per-step fields</th>
       <th>First output (UTC)</th><th>Last output (UTC)</th><th>Layout</th></tr></thead>
@@ -45,6 +47,8 @@
     <aside class="panel">
       <h1 id="run-name"></h1>
       <p id="run-facts" class="muted"></p>
+      <p id="run-record" class="small run-only"></p>
+      <details id="record-details" class="small run-only" hidden><summary>Run record (ptm.runs Run.record)</summary><pre id="record-lines" class="sidecar"></pre></details>
       <div class="row segmented" role="group" aria-label="View">
         <button id="view-3d" type="button" class="on" aria-pressed="true">3-D</button><button id="view-2d" type="button" aria-pressed="false" disabled>Map</button>
       </div>
@@ -60,7 +64,76 @@
       <canvas id="colorbar" class="colorbar"></canvas>
       <p id="frame-note" class="muted small" hidden></p>
       <p id="limits-method" class="muted small"></p>
-      <div class="row"><button id="script-show" type="button" aria-expanded="false">Copy as script</button></div>
+      <section id="compare-section" hidden>
+        <p id="compare-head" class="small"></p>
+        <p id="compare-refusal" class="refusal small" hidden></p>
+        <div id="compare-pair" class="compare-pick">
+          <label>Pair steps by <select id="pair-rule">
+            <option value="shared">the output times both runs share (default)</option>
+            <option value="elapsed">time since each run's first step, within a tolerance</option>
+            <option value="solar">sub-solar longitude (local solar time), within a tolerance</option>
+            <option value="epoch">nearest ephemeris time, within a maximum offset</option>
+            <option value="step">a pair of steps I give (a fixed offset)</option>
+          </select></label>
+          <label id="pair-tol-row" hidden>Tolerance <input id="pair-tol" type="number" min="0" step="any"> <span id="pair-tol-unit"></span></label>
+          <span id="pair-steps-row" hidden>
+            <label>Step of A <input id="pair-a" type="number" min="0" step="1"></label>
+            <label>pairs with step of B <input id="pair-b" type="number" min="0" step="1"></label>
+          </span>
+          <button id="pair-apply" type="button">Pair</button>
+          <p class="muted small">Steps are paired by ptm.pairing. Nothing is interpolated in time; the time between the two steps of a pair is shown with it.</p>
+        </div>
+        <p id="compare-rule" class="small"></p>
+        <p id="compare-geometry" class="small"></p>
+        <p id="compare-geometry-warning" class="refusal small" role="alert" hidden></p>
+        <p id="compare-sun" class="small" hidden></p>
+        <p id="compare-stats" class="small"></p>
+      </section>
+      <div class="row actions run-only">
+        <button id="figure-show" type="button">Figure...</button>
+        <button id="animation-show" type="button">Animation...</button>
+        <button id="compare-show" type="button">Compare...</button>
+      </div>
+      <section id="export-section" class="export run-only" hidden>
+        <h2 id="export-title"></h2>
+        <p id="export-what" class="muted small"></p>
+        <label>Output folder <input id="export-folder" type="text" spellcheck="false" placeholder="/absolute/path/of/an/existing/folder"></label>
+        <label>File name <input id="export-name" type="text" spellcheck="false"></label>
+        <div id="export-figure-opts">
+          <label>Draw <select id="export-source"><option value="step">the step on screen</option><option value="avg">the average (statistics file)</option><option value="max">the maximum (statistics file)</option><option value="min">the minimum (statistics file)</option></select></label>
+        </div>
+        <div id="export-movie-opts">
+          <label>First step <input id="export-first" type="number" min="0" step="1"></label>
+          <label>Last step <input id="export-last" type="number" min="0" step="1"></label>
+          <label>Every <input id="export-stride" type="number" min="1" step="1" value="1"> step(s), at <input id="export-fps" type="number" min="0.1" max="60" step="any" value="10"> frames per second</label>
+          <p id="export-count" class="muted small"></p>
+        </div>
+        <label>View <select id="export-view"><option value="">automatic</option><option value="map">map (latitude, longitude)</option><option value="plan">plan (distances)</option></select></label>
+        <label><input type="checkbox" id="export-screen" checked> Use the colormap and limits on screen</label>
+        <p id="export-refusal" class="refusal small" hidden></p>
+        <button id="export-go" type="button">Write</button> <button id="export-close" type="button">Close</button>
+        <p id="export-status" class="small"></p>
+        <div id="export-result" hidden>
+          <p class="small">Files written:</p>
+          <ul id="export-files" class="export-files"></ul>
+          <p class="small">Provenance record, <span id="export-sidecar-name" class="export-files"></span>:</p>
+          <pre id="export-sidecar" class="sidecar"></pre>
+          <p class="small">The same call as a script (set ROOT to the folder given to --root; it writes under a new name, since ptm.export does not overwrite):</p>
+          <pre id="export-script" class="sidecar"></pre>
+        </div>
+      </section>
+      <section id="compare-pick" class="compare-pick run-only" hidden>
+        <h2>Compare with another run</h2>
+        <p class="muted small">Shows B - A on this run's mesh, with this run as A. ptm.compare refuses runs on different meshes, and pairs steps only when the two time axes are equal or a pair of steps is given.</p>
+        <label>Run B <select id="compare-b"></select></label>
+        <button id="compare-go" type="button">Open the comparison</button> <button id="compare-close" type="button">Close</button>
+      </section>
+      <section id="jobs-section" class="run-only" hidden>
+        <h2>Exports</h2>
+        <p class="muted small">Exports run in the workbench server and go on if this page is closed.</p>
+        <ul id="jobs" class="jobs small"></ul>
+      </section>
+      <div class="row run-only"><button id="script-show" type="button" aria-expanded="false">Copy as script</button></div>
       <section id="script-section" class="script" hidden>
         <p class="muted small">Python that reads the values on screen with ptm.runs: the frame behind the colors, the limits, and the picked facet's series and profile. Set ROOT to the folder given to --root. It follows the view while open.</p>
         <pre id="script-text" class="script-text"></pre>

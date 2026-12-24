@@ -236,6 +236,11 @@ jobs:
       - name: Run-folder reader (ptm.runs)
         run: python3 src/python/tests/test_runs.py
 
+      # The page's diagnostics record (display, device pixel ratio, GPU, frame
+      # times): token and size cap, validation, standard error and session log.
+      - name: Workbench client diagnostics (workbench/ptm_workbench)
+        run: python3 workbench/tests/test_diagnostics.py
+
       # The workbench server over loopback HTTP, against run folders written
       # in a temporary directory: token, Host and Origin checks, binary
       # layouts, and values equal to ptm.runs bit for bit.
@@ -257,6 +262,13 @@ jobs:
       - name: Engine run driver (ptm.run, no engine needed)
         run: python3 src/python/tests/test_engine_process.py
 
+      # GPU job admission against a fake engine, monitor and preflight, no GPU:
+      # one GPU job at a time with no configuration, the user settings, the
+      # optional machine policy (locks, idle time, engine source, preflight,
+      # temperature and time stops).
+      - name: GPU job admission (ptm.gpu_admission, fake engine)
+        run: python3 src/python/tests/test_gpu_admission.py
+
       # Detached jobs against a fake engine script: the job record, heartbeat,
       # states, stops, refusals (GPU, foreign view factors) and the command
       # that reproduces a job.
@@ -268,6 +280,12 @@ jobs:
       # percentile gates (a maximum is refused).
       - name: Campaigns and gates (ptm.campaign, fake engine)
         run: python3 src/python/tests/test_campaign.py
+
+      # The workbench's monitor page over loopback HTTP, against fake job and
+      # campaign records: states as ptm.jobs and ptm.campaign judge them, gate
+      # results, alerts, the event stream, and no stop without the token.
+      - name: Workbench monitor (workbench/ptm_workbench/monitor)
+        run: python3 workbench/tests/test_monitor.py
 
       # Discovery and the run preflight: the report names the right fetch command for each
       # missing kernel set (the Europa kernel and the Moon kernels need different ones).

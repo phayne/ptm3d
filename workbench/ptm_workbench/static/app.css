@@ -7,6 +7,7 @@
   --panel: #f7f7f5;
   --line: #d8dadd;
   --accent: #1f4e9a;
+  --accent2: #b4530f;
   --warn: #9a3412;
   --alert-bg: #fdecea;
   --alert-fg: #7f1d1d;
@@ -20,6 +21,7 @@ body.dark {
   --panel: #1f2226;
   --line: #34383e;
   --accent: #8ab4f8;
+  --accent2: #f6ad55;
   --warn: #fdba74;
   --alert-bg: #4a1d1d;
   --alert-fg: #fecaca;
@@ -103,3 +105,15 @@ details summary { cursor: pointer; margin: 22px 0 6px; font-family: var(--serif)
 .profile-table td.why { color: var(--muted); font-size: 11.5px; }
 .script { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
 .script-text { font: 11px/1.4 ui-monospace, Menlo, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; overflow-x: auto; white-space: pre; max-height: 320px; user-select: text; }
+
+/* Exports and the Compare page */
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.export, .compare-pick { border: 1px solid var(--line); border-radius: 4px; padding: 8px; margin: 6px 0; }
+.export label, .compare-pick label { display: block; margin: 4px 0; }
+.export input[type=text] { width: 100%; box-sizing: border-box; }
+.export input[type=number] { width: 6em; }
+.export-files { font-family: ui-monospace, Menlo, monospace; font-size: 11px; word-break: break-all; }
+.sidecar { max-height: 220px; overflow: auto; font-size: 11px; background: var(--bg2, transparent); border: 1px solid var(--line); padding: 4px; white-space: pre-wrap; word-break: break-all; }
+.refusal { border-left: 3px solid var(--warn); padding: 4px 8px; }
+.jobs li { margin: 2px 0; }
+.page-run.compare-mode .run-only { display: none; }

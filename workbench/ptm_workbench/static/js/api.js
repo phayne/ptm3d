@@ -32,6 +32,16 @@ async function request(path) {
   return response;
 }
 
+export async function postJson(path, body) {
+  const token = sessionStorage.getItem(TOKEN_KEY) || '';
+  const response = await fetch(path, { method: 'POST', cache: 'no-store', body: JSON.stringify(body),
+    headers: { 'X-PTM-Token': token, 'Content-Type': 'application/json' } });
+  let data = null;
+  try { data = await response.json(); } catch (e) { /* body was not JSON */ }
+  if (!response.ok) throw new ApiError(response.status, (data && data.error) || `HTTP ${response.status}`);
+  return data;
+}
+
 export async function getJson(path) {
   return (await request(path)).json();
 }
@@ -46,6 +56,7 @@ const enc = encodeURIComponent;
 export const api = {
   runs: (rescan = false) => getJson(rescan ? '/api/runs?rescan=1' : '/api/runs'),
   run: id => getJson(`/api/run/${enc(id)}`),
+  record: id => getJson(`/api/run/${enc(id)}/record`),
   range: (id, field) => getJson(`/api/run/${enc(id)}/range/${enc(field)}`),
 
   // Geometry body: 32-byte header, float32 vertices, uint32 indices (ptm_workbench.formats).
@@ -106,6 +117,27 @@ export const api = {
     if (names.length !== n) throw new Error(`profile names ${names.length} fields for ${n} values`);
     return { names, written: new Uint32Array(buffer, 4, n), values: new Float32Array(buffer, 4 + 4 * n, n), face, step };
   },
+
+  // Can runs A and B be compared, how do their steps pair under a rule, and at what solar geometry
+  // (ptm_workbench.actions.compare_check). `pairing` is the rule's query, e.g. 'rule=elapsed&tol=0'.
+  compareCheck: (a, b, pairing = '') => getJson(`/api/compare/${enc(a)}/${enc(b)}${pairing ? '?' + pairing : ''}`),
+
+  // Sun elevation at a facet in A at step sa and in B at step sb (ptm_workbench.actions.sun_at_facet).
+  compareSun: (a, b, face, sa, sb) => getJson(`/api/compare/${enc(a)}/${enc(b)}/sun/${face}/${sa}/${sb}`),
+
+  // B - A at step sa of A and its paired step sb of B as float32, padded like a frame; statistics,
+  // pairing rule and solar geometry in X-PTM-Diff.
+  async compareFrame(a, b, field, sa, sb, pad, pairing = '') {
+    const { buffer, headers } = await getBinary(`/api/compare/${enc(a)}/${enc(b)}/frame/${enc(field)}/${sa}/${sb}?pad=${pad}${pairing ? '&' + pairing : ''}`);
+    const info = JSON.parse(headers.get('X-PTM-Diff') || 'null');
+    if (!info) throw new Error('the difference arrived without its statistics');
+    return { values: new Float32Array(buffer), field, step: sa, stepB: sb, info, faces: parseInt(headers.get('X-PTM-Faces'), 10) };
+  },
+
+  capabilities: () => getJson('/api/export/capabilities'),
+  startExport: (kind, body) => postJson(`/api/export/${kind}`, body),
+  jobs: () => getJson('/api/jobs'),
+  job: id => getJson(`/api/job/${enc(id)}`),
 
   // One frame as float32, followed by zeros up to a multiple of `pad` values.
   async frame(id, field, step, pad) {

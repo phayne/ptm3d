@@ -19,8 +19,9 @@ reason. A maximum or minimum over the facets is refused: one facet decides
 it. Each gate has a version, and its definition is recorded with the
 results.
 
-Only CPU jobs are run. A cell whose configuration asks for a GPU is refused,
-as :func:`ptm.jobs.submit` refuses it.
+Only CPU jobs are run. A cell whose configuration asks for a GPU is refused:
+a GPU job is submitted on its own with :func:`ptm.jobs.submit`, which runs
+one GPU job at a time (:mod:`ptm.gpu_admission`).
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ import time
 import warnings
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -334,17 +335,28 @@ class CampaignETA:
 
 
 def _holds_slot(s: CellStatus) -> bool:
-    """Whether a cell's job takes one of the campaign's slots: it runs, or a process of it is alive."""
+    """Whether a cell's job takes one of the campaign's slots: it runs, or a process of it is alive.
+
+    A job reads ``FAILED`` from its exit record while its supervisor still
+    runs the output checks and writes the completion record, so a job that is
+    not ``DONE`` holds its slot while any process it recorded is alive.
+    """
     if s.state in ("RUNNING", "STALLED"):
         return True
-    return s.state in ("EXITED", "UNKNOWN") and s.attempt > 0 and _job_alive(s.run_dir)
+    return s.state != "DONE" and s.attempt > 0 and _job_alive(s.run_dir)
 
 
 def _retryable(s: CellStatus) -> bool:
-    """Whether a cell can run again on request: failed, lost, refused, or its job is gone."""
-    if s.state in ("FAILED", "LOST", "REFUSED"):
+    """Whether a cell can run again on request: refused, or failed, lost or unknown with its job gone.
+
+    A job folder is renamed for a retry, so it must not be retried while a
+    process of the job is alive: a supervisor still at its output checks
+    would write its completion record into the next attempt's folder.
+    """
+    if s.state == "REFUSED":
         return True
-    return s.state in ("EXITED", "UNKNOWN") and s.attempt > 0 and not _job_alive(s.run_dir)
+    return (s.state in ("FAILED", "LOST", "EXITED", "UNKNOWN") and s.attempt > 0
+            and not _job_alive(s.run_dir))
 
 
 def _job_alive(run_dir: Optional[Path]) -> bool:
@@ -1047,10 +1059,9 @@ class Campaign:
                                      self.extra_args)
             if gpu:
                 raise CampaignRefused(
-                    f"cell {cell.name!r} asks for a GPU ({'; '.join(gpu)}). GPU jobs are "
-                    f"not accepted yet: the rule that admits them (one GPU job per "
-                    f"machine, a local machine policy, temperature limits) is not in "
-                    f"place. Campaigns run CPU cells only.")
+                    f"cell {cell.name!r} asks for a GPU ({'; '.join(gpu)}). Campaigns run "
+                    f"CPU cells only. Submit a GPU job on its own with ptm.jobs.submit, "
+                    f"which runs one GPU job at a time.")
         seen: Dict[str, List[str]] = {}
         for cell in given:
             seen.setdefault(json.dumps(cell.as_dict()["overrides"], sort_keys=True),
@@ -1253,11 +1264,16 @@ class Campaign:
                                   run_dir, js, wall, gates))
         return self._mark_held(out)
 
-    def _writers(self, statuses: Sequence[CellStatus]) -> Dict[str, str]:
-        """``{view-factor file: cell}`` for each running cell whose engine is building that file."""
+    def _writers(self, statuses: Sequence[CellStatus],
+                 holding: Optional[Set[str]] = None) -> Dict[str, str]:
+        """``{view-factor file: cell}`` for each running cell whose engine is building that file.
+
+        ``holding`` names the cells that hold a slot, when the caller has
+        judged them already; otherwise each cell is judged here.
+        """
         writers: Dict[str, str] = {}
         for s in statuses:
-            if _holds_slot(s):
+            if (s.name in holding) if holding is not None else _holds_slot(s):
                 builds = self._entry(s.name)["attempts"][-1].get("builds_view_factors")
                 if builds:
                     writers.setdefault(builds, s.name)
@@ -1280,11 +1296,13 @@ class Campaign:
         """Submit cells up to ``max_concurrent`` jobs at once, and gate the cells that are DONE.
 
         ``PENDING`` cells are submitted in the recorded order. ``DONE``
-        cells are never run again. A ``FAILED``, ``LOST`` or ``REFUSED``
-        cell, or an ``EXITED`` or ``UNKNOWN`` one whose processes are gone,
+        cells are never run again. A ``REFUSED`` cell, or a ``FAILED``,
+        ``LOST``, ``EXITED`` or ``UNKNOWN`` one whose processes are gone,
         is run again only with ``retry``, after its job folder is renamed
         ``run.attempt-<k>``. A cell whose job is running is left as it is,
-        and holds a slot while a process of its job is alive. A cell is
+        and a cell that is not ``DONE`` holds a slot while a process of its
+        job is alive (a job is ``FAILED`` from its exit record while its
+        supervisor still writes the completion record). A cell is
         ``HELD`` while another cell's engine builds the view-factor file it
         names. A cell whose submit is refused becomes ``REFUSED`` with the
         reason, with a warning, and the next cell is tried. The engine's
@@ -1476,9 +1494,16 @@ class Campaign:
             # so a job is busy while a process it recorded is alive. A cell is
             # still to submit if it waits and a slot is free; a job that ended
             # after advance() frees one, which the next advance() fills.
-            busy = any(_holds_slot(s) and s.state != "STALLED" for s in statuses)
-            free = int(max_concurrent) > sum(_holds_slot(s) for s in statuses)
-            waiting = any(s.state == "PENDING" or s.name in to_retry for s in statuses)
+            # Each cell is judged once here: a process can end between two looks,
+            # and the answers must agree. A HELD cell whose writer no longer holds
+            # a slot (it ended after status() looked) is still to submit.
+            holding = {s.name for s in statuses if _holds_slot(s)}
+            writers = self._writers(statuses, holding)
+            busy = any(s.name in holding and s.state != "STALLED" for s in statuses)
+            free = int(max_concurrent) > len(holding)
+            waiting = any(s.state == "PENDING" or s.name in to_retry
+                          or (s.state == "HELD" and self._vf_path(s.name) not in writers)
+                          for s in statuses)
             if not busy and not (waiting and free):
                 self.evaluate_gates()
                 return self.status()

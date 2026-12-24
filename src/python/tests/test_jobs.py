@@ -18,8 +18,10 @@ What is checked:
    UNKNOWN for a run launched outside ptm.jobs or a job with no heartbeat.
 2. The job outlives the process that submitted it and completes.
 3. A stop at a boundary signals nothing, a forced stop ends the engine.
-4. GPU settings, a view-factor file of another mesh, a non-empty output
-   folder and --output in the arguments are refused before anything runs.
+4. GPU settings and flags are read (a policy the settings require, and
+   absent, refuses them); a view-factor file of another mesh, a non-empty
+   output folder and --output in the arguments are refused before anything
+   runs.
 5. The record holds the engine's environment (names only for the rest), the
    engine and config digests, and command() reproduces the engine's
    environment and arguments when run with sh.
@@ -365,18 +367,29 @@ def test_eta_is_unknown_until_the_first_step_completes(tmp):
 
 # --- refusals ---------------------------------------------------------------------
 
-def test_gpu_settings_are_refused(tmp):
+def test_gpu_settings_are_read(tmp):
+    # Every GPU setting and a GPU flag make a GPU job. Settings of the test that
+    # require a machine policy, and no policy, turn its admission into a refusal
+    # that names the setting; nothing of the host is read.
     exe, config, _ = setup(tmp)
+    settings = Path(tmp) / "settings.yaml"
+    settings.write_text(f"require_machine_policy: true\nstate_dir: {Path(tmp) / 'state'}\n")
+    no_policy = Path(tmp) / "no_policy.yaml"
     for text in ("thermal:\n  use_gpu: true\n", "illumination:\n  use_gpu: yes\n",
                  "radiation:\n  enabled: false\n  use_gpu: 'true'\n"):
         config.write_text(text)
-        expect_refused("GPU jobs are not accepted yet",
-                       lambda: jobs.submit(config, Path(tmp) / "gpu", exe=exe, cwd=tmp))
+        expect_refused("require_machine_policy: true",
+                       lambda: jobs.submit(config, Path(tmp) / "gpu", exe=exe, cwd=tmp,
+                                           machine_policy=no_policy, user_settings=settings))
     exe, config, _ = setup(tmp)
-    expect_refused("command-line flag --use-gpu-thermal",
+    expect_refused("require_machine_policy: true",
                    lambda: jobs.submit(config, Path(tmp) / "gpu", exe=exe, cwd=tmp,
-                                       extra_args=["--use-gpu-thermal"]))
+                                       extra_args=["--use-gpu-thermal"],
+                                       machine_policy=no_policy, user_settings=settings))
     assert not (Path(tmp) / "gpu").exists(), "a refused job writes nothing"
+    config.write_text("thermal:\n  use_gpu: false\n")
+    assert jobs.gpu_admission(config, exe=exe, cwd=tmp, machine_policy=no_policy,
+                              user_settings=settings)["requested"] is False
 
 
 def test_output_folder_and_arguments_are_refused(tmp):
@@ -520,7 +533,7 @@ TESTS = [
     test_stop_at_boundary_signals_nothing,
     test_stop_requested_before_launch_starts_nothing,
     test_eta_is_unknown_until_the_first_step_completes,
-    test_gpu_settings_are_refused,
+    test_gpu_settings_are_read,
     test_output_folder_and_arguments_are_refused,
     test_view_factors_are_checked_by_fingerprint_not_name,
     test_command_reproduces_environment_and_arguments,

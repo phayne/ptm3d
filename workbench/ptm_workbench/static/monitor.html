@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PTM3D monitor</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/monitor.css">
+<script type="module" src="/static/js/monitor.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <a href="/" class="brand">PTM3D workbench</a>
+  <span class="crumb">Monitor</span>
+  <span class="spacer"></span>
+  <span id="live" class="live" aria-live="polite">connecting</span>
+  <label class="toggle"><input type="checkbox" id="dark"> Dark</label>
+</header>
+<div id="alert" class="alert" role="alert" hidden></div>
+
+<main class="page monitor">
+  <p id="facts" class="facts muted"></p>
+
+  <section aria-labelledby="alerts-title">
+    <h2 id="alerts-title">Alerts</h2>
+    <ul id="alerts" class="alerts"></ul>
+    <p id="alerts-none" class="muted" hidden>No alerts.</p>
+  </section>
+
+  <section aria-labelledby="campaigns-title">
+    <h2 id="campaigns-title">Campaigns</h2>
+    <div id="legend" class="legend" aria-label="Cell states"></div>
+    <div id="campaigns"></div>
+    <p id="campaigns-none" class="muted" hidden>No campaign (campaign.json) under the root folder.</p>
+  </section>
+
+  <section aria-labelledby="jobs-title">
+    <h2 id="jobs-title">Jobs outside campaigns</h2>
+    <table class="table">
+      <thead><tr><th>Job</th><th>State</th><th>Heartbeat</th><th>Progress</th><th>Time left</th>
+        <th>Submitted (UTC)</th><th>Why this state</th><th>Actions</th></tr></thead>
+      <tbody id="jobs-body"></tbody>
+    </table>
+    <p id="jobs-none" class="muted" hidden>No job (job/job.json) under the root folder outside a campaign.</p>
+  </section>
+</main>
+
+<dialog id="stop-dialog" class="dialog">
+  <form method="dialog">
+    <h2>Stop <span id="stop-name"></span> at its next boundary?</h2>
+    <p id="stop-note" class="note"></p>
+    <p id="stop-error" class="warn" hidden></p>
+    <div class="dialog-buttons">
+      <button value="cancel" type="submit">Cancel</button>
+      <button id="stop-confirm" value="stop" type="button" class="danger">Stop at boundary</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="command-dialog" class="dialog">
+  <form method="dialog">
+    <h2>Command that reproduces <span id="command-name"></span></h2>
+    <p id="command-note" class="note"></p>
+    <textarea id="command-text" readonly rows="8" spellcheck="false"></textarea>
+    <div class="dialog-buttons">
+      <span id="command-copied" class="muted" aria-live="polite"></span>
+      <button id="command-copy" type="button">Copy</button>
+      <button value="close" type="submit">Close</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
