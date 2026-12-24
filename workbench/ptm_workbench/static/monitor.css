@@ -1,0 +1,90 @@
+/* Monitor page. A state is always shown as a word and a symbol; its color only repeats them. */
+
+:root {
+  --state-running: #2a78d6;
+  --state-done: #0ca30c;
+  --state-exited: #6250d6;
+  --state-stalled: #fab219;
+  --state-lost: #ec835a;
+  --state-failed: #d03b3b;
+  --state-idle: #c3c2b7;
+  --state-unknown: #8a8984;
+}
+body.dark {
+  --state-running: #3987e5;
+  --state-exited: #9085e9;
+  --state-idle: #5b5a55;
+}
+
+/* The monitor page scrolls as a document, not inside a fixed-height main area. */
+html, body { height: auto; min-height: 100%; }
+.monitor { flex: 1; overflow: visible; }
+.why { color: var(--muted); font-size: 12.5px; }
+.facts { margin: 0 0 4px; }
+.live { font-size: 13px; color: var(--muted); }
+.live.down { color: var(--warn); }
+
+.alerts { list-style: none; margin: 0; padding: 0; }
+.alerts li { display: grid; grid-template-columns: 9.5em 16em 1fr; gap: 10px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.alerts .kind { font-weight: 600; }
+.alerts .where { font-family: var(--serif); font-size: 15px; word-break: break-all; }
+.sev-critical .kind { color: var(--alert-fg); }
+.sev-critical { background: var(--alert-bg); }
+.sev-serious .kind, .sev-warning .kind { color: var(--warn); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 4px 0 10px; font-size: 12.5px; }
+.legend .item { display: flex; align-items: center; gap: 6px; }
+.legend .swatch { width: 18px; height: 12px; border-radius: 2px; }
+.legend .meaning { color: var(--muted); }
+
+.campaign { margin: 8px 0 22px; }
+.campaign h3 { font-family: var(--serif); font-weight: normal; font-size: 18px; margin: 0 0 2px; }
+.campaign .subhead { font-weight: 600; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+.campaign .eta { margin: 2px 0 8px; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 6px 0 12px; }
+.cell { text-align: left; border: 1px solid var(--line); border-top-width: 6px; border-radius: 4px; padding: 6px 8px; background: var(--bg); min-height: 74px; display: flex; flex-direction: column; gap: 2px; }
+.cell:hover, .cell:focus-visible { border-color: var(--accent); }
+.cell .cname { font-family: var(--serif); font-size: 15px; word-break: break-all; }
+.cell .cstate { font-size: 12.5px; font-weight: 600; }
+.cell .cmeta { font-size: 12px; color: var(--muted); }
+.cell.selected { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.swatch.s-RUNNING, .cell.s-RUNNING { border-top-color: var(--state-running); }
+.swatch.s-RUNNING { background: var(--state-running); }
+.swatch.s-DONE, .cell.s-DONE { border-top-color: var(--state-done); }
+.swatch.s-EXITED, .cell.s-EXITED { border-top-color: var(--state-exited); }
+.swatch.s-STALLED, .cell.s-STALLED { border-top-color: var(--state-stalled); }
+.swatch.s-LOST, .cell.s-LOST { border-top-color: var(--state-lost); }
+.swatch.s-FAILED, .cell.s-FAILED, .swatch.s-REFUSED, .cell.s-REFUSED { border-top-color: var(--state-failed); }
+.swatch.s-PENDING, .cell.s-PENDING, .swatch.s-HELD, .cell.s-HELD { border-top-color: var(--state-idle); }
+.cell.s-HELD { border-top-style: dashed; }
+.swatch.s-UNKNOWN, .cell.s-UNKNOWN, .swatch.s-NOTREAD, .cell.s-NOTREAD { border-top-color: var(--state-unknown); }
+.swatch.s-DONE { background: var(--state-done); }
+.swatch.s-EXITED { background: var(--state-exited); }
+.swatch.s-STALLED { background: var(--state-stalled); }
+.swatch.s-LOST { background: var(--state-lost); }
+.swatch.s-FAILED, .swatch.s-REFUSED { background: var(--state-failed); }
+.swatch.s-PENDING { background: transparent; border: 2px solid var(--state-idle); }
+.swatch.s-HELD { background: transparent; border: 2px dashed var(--state-idle); }
+.swatch.s-UNKNOWN, .swatch.s-NOTREAD { background: repeating-linear-gradient(45deg, var(--state-unknown) 0 3px, transparent 3px 6px); border: 1px solid var(--state-unknown); }
+.cell.s-UNKNOWN, .cell.s-NOTREAD { background-image: repeating-linear-gradient(45deg, transparent 0 7px, var(--panel) 7px 9px); }
+
+.state { white-space: nowrap; font-weight: 600; }
+.verdict-PASS { color: var(--fg); }
+.verdict-FAIL { color: var(--alert-fg); background: var(--alert-bg); padding: 0 4px; border-radius: 3px; }
+.verdict-NOT { color: var(--warn); }
+.gates td { font-size: 13px; }
+.gates .rule { color: var(--muted); font-size: 12px; }
+.excluded { margin: 0; padding-left: 16px; font-size: 12.5px; }
+.actions { white-space: nowrap; }
+.actions button, .actions a { margin-right: 6px; font-size: 12.5px; }
+button.danger { border-color: var(--warn); color: var(--warn); }
+tr.selected td { background: var(--panel); }
+
+.dialog { max-width: 720px; width: 90vw; border: 1px solid var(--line); border-radius: 6px; color: var(--fg); background: var(--bg); }
+.dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+.dialog h2 { margin-top: 0; word-break: break-all; }
+.dialog textarea { width: 100%; font: 12px/1.4 ui-monospace, Menlo, monospace; color: var(--fg); background: var(--panel); border: 1px solid var(--line); }
+.dialog-buttons { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 10px; }
+.dialog-buttons span { flex: 1; }
