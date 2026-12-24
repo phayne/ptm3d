@@ -110,6 +110,13 @@
   tutorial (through the eclipses in its spin-up) change, by up to 0.09 K and 0.22 K in the
   statistics. GPU, CPU scalar, streamed and lateral-conduction runs stop with an error when the
   key is set. See [thermal-model.md §6.4](docs/thermal-model.md#64-eclipses).
+- **Removed: unused code in `ptm_thermal_sim.cpp`:** the mesh import helper
+  `importMeshWithFallback` (never called; the ASCII PLY reader it fell back on stays, it has
+  other callers), the constant `DEFAULT_ICE_ALBEDO`, a declaration of a five-argument
+  `writeLocationDepthCSV` that had no definition (the six-argument function that writes the
+  depth CSV files stays), and the defaulted move operations of the joining-thread wrapper,
+  which is never moved. Results are unchanged.
+
 - **Found: during eclipse partial phases the default composition infers the incidence-angle albedo
   from the occulted flux** (PTM-1067). A partly covered disk is treated as light at grazing
   incidence, so the absorbed direct flux is too low by up to 15% (Hapke law) or 61% (Hayne law),
