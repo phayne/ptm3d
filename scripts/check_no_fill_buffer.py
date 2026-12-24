@@ -83,7 +83,7 @@ def self_test():
     assert calls_in(py_bad, python=True) == [3], calls_in(py_bad, python=True)
     names = {p.relative_to(REPO).as_posix() for p in sources(REPO)}
     for must in ("src/cpp/gpu/thermal_opencl.cpp", "src/cpp/gpu/radiosity_opencl.cpp", "src/cpp/gpu/bvh_opencl.cpp",
-                 "src/cpp/gpu/thermal_kernels.cl", "src/cpp/gpu/radiosity_kernels.cl", "src/cpp/gpu/opencl_config.h"):
+                 "src/cpp/gpu/thermal_kernels.cl", "src/cpp/gpu/opencl_config.h"):
         assert must in names, f"scan does not cover {must}"
     assert not any(n.startswith(("build", "third_party/")) for n in names)
     print(f"check_no_fill_buffer self-test: PASS (C, OpenCL and Python calls are caught on their line; comments "

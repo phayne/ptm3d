@@ -202,47 +202,6 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
     target_link_libraries(ptm_exosphere PRIVATE stdc++fs)
 endif()
 
-# =====================================================================================
-# Optional test
-# =====================================================================================
-if(BUILD_TESTS)
-    add_executable(test_exosphere_physics
-        test_transport_physics.cpp
-    )
-    target_include_directories(test_exosphere_physics PRIVATE
-        ${CMAKE_SOURCE_DIR}/src/cpp
-        ${CMAKE_SOURCE_DIR}/src/cpp/constants
-        ${EIGEN3_INCLUDE_DIR}
-    )
-    target_link_libraries(test_exosphere_physics
-        PRIVATE
-        exosphere_core
-        constants
-        Eigen3::Eigen
-    )
-    if(OpenMP_CXX_FOUND)
-        if(APPLE AND (CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang"))
-            if(OpenMP_CXX_FLAGS)
-                string(REPLACE " " ";" OMP_FLAGS_LIST "${OpenMP_CXX_FLAGS}")
-                target_compile_options(test_exosphere_physics PRIVATE ${OMP_FLAGS_LIST})
-            else()
-                target_compile_options(test_exosphere_physics PRIVATE -Xpreprocessor -fopenmp)
-            endif()
-            if(OpenMP_omp_LIBRARY)
-                target_link_libraries(test_exosphere_physics PRIVATE ${OpenMP_omp_LIBRARY})
-            elseif(LIBOMP_LIB)
-                target_link_libraries(test_exosphere_physics PRIVATE ${LIBOMP_LIB})
-            endif()
-        else()
-            target_link_libraries(test_exosphere_physics PRIVATE OpenMP::OpenMP_CXX)
-        endif()
-    endif()
-    set_target_properties(test_exosphere_physics
-        PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    )
-endif()
-
 # Cutoff benchmark test (always build)
 add_executable(test_cutoff_benchmark
     test_cutoff_benchmark.cpp

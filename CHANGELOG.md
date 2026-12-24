@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Removed: source files and a build option that nothing builds or loads:** the adaptive
+  time-stepper factory `thermal_utils.h` (it included two headers that are not in the
+  repository), the H-matrix profiler `profile_hmatrix.cpp` (no target), the unused copy of the
+  radiosity kernels `radiosity_kernels.cl` (the solver compiles only the embedded kernel text;
+  its build-tree copy and install line go with it), and the `BUILD_TESTS` option, which could
+  not be configured because the `tests/` directory it added does not exist. The compiled
+  programs are unchanged.
+
 - **Exosphere: ballistic hops weighted by the landing density per unit area (changes every
   exosphere transport result):** the transport gave each target face the weight P(d) A_j,
   where P(d) is the density of the hop length, (d/L^2) K0(d/L) with L = 2kT/(mg). P(d) already

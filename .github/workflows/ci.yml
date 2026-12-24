@@ -19,8 +19,8 @@
 # delete both `continue-on-error` lines and that warning. ci-gate reads the `continue-on-error`
 # lines from this file, so it needs no edit.
 #
-# CSPICE has no apt or brew package and is fetched from NAIF. The BUILD_TESTS option adds a
-# tests/ subdirectory that does not exist, so CI builds the test programs by target name.
+# CSPICE has no apt or brew package and is fetched from NAIF. CI builds the test programs by
+# target name.
 
 name: ci
 

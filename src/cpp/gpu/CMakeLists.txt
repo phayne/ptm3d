@@ -197,16 +197,10 @@ elseif(GPU_BACKEND_USED STREQUAL "OPENCL")
         ${CMAKE_CURRENT_BINARY_DIR}/thermal_kernels.cl
         COPYONLY
     )
-    configure_file(
-        ${CMAKE_CURRENT_SOURCE_DIR}/radiosity_kernels.cl
-        ${CMAKE_CURRENT_BINARY_DIR}/radiosity_kernels.cl
-        COPYONLY
-    )
 
     # Install kernel files
     install(FILES
         thermal_kernels.cl
-        radiosity_kernels.cl
         DESTINATION share/ptm/kernels
     )
 endif()
