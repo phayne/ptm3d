@@ -520,15 +520,6 @@ inline FaceGeom faceGeometryAt(const PositionTrack& tr, const Vec3& face_km, dou
     return faceGeometry(face_km, s, o, r_sun_km, r);
 }
 
-namespace detail {
-// (x - rho) - level [solar radii]: positive is clear at level +1, negative is total at level -1.
-// Invalid geometry reads as clear. Has no caller.
-inline double bandResidual(const FaceGeom& g, double level) {
-    if (!g.valid) return 1e9;
-    return (g.x - g.rho) - level;
-}
-}  // namespace detail
-
 /**
  * @brief Times in (t0, t1) at which the face enters or leaves the partial band, sorted.
  *
