@@ -159,11 +159,10 @@ bool runBatch(ThermalOpenCLSolver& s, const Problem& P, size_t start, size_t n, 
         for (size_t f = 0; f < n; ++f) fout[t * n + f] = P.flux[static_cast<size_t>(P.eq_steps + t) * nf + start + f];
     const std::vector<float> fnext(fout.begin(), fout.begin() + static_cast<std::ptrdiff_t>(n));
     std::vector<float> discard, out;
-    s.solvePersistentMultipleCycles(feq, discard, P.eq_steps, P.eq_dt, 0, nullptr, 0, -1, nullptr, nullptr,
-                                    nullptr, &fnext);
-    if (!s.lastSolveOk()) return false;
-    s.solvePersistentMultipleCycles(fout, out, P.out_steps, P.out_dt, 0);
-    if (!s.lastSolveOk()) return false;
+    if (!s.solvePersistentMultipleCycles(feq, discard, P.eq_steps, P.eq_dt, 0, nullptr, 0, -1, nullptr,
+                                         nullptr, nullptr, &fnext))
+        return false;
+    if (!s.solvePersistentMultipleCycles(fout, out, P.out_steps, P.out_dt, 0)) return false;
     std::vector<float> Tall, Tlo;
     s.downloadAllTemps(Tall);
     if (comp) s.downloadAllTempsLo(Tlo);

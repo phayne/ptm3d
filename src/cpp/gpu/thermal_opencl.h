@@ -263,8 +263,11 @@ public:
      * @param accum_start  First output step of both accumulators
      * @param accum_end    One past the last output step, -1 for n_timesteps
      * @param depth        Optional depth-map accumulator, see DepthAccumIO
+     * @return true only if every dispatch ran and every requested result was read
+     *         back. On false, output_temps and the accumulators hold no valid
+     *         values and must not be used.
      */
-    void solvePersistentAllTimesteps(
+    [[nodiscard]] bool solvePersistentAllTimesteps(
         const std::vector<float>& all_flux,
         std::vector<float>& output_temps,
         int n_timesteps,
@@ -299,8 +302,10 @@ public:
      * @param final_wraps   The output pass is followed by a replay of the same
      *                      flux sequence, so its last step interpolates toward
      *                      frame 0.
+     * @return true only if every dispatch ran and every requested result was read
+     *         back, as for solvePersistentAllTimesteps().
      */
-    void solvePersistentMultipleCycles(
+    [[nodiscard]] bool solvePersistentMultipleCycles(
         const std::vector<float>& all_flux,
         std::vector<float>& output_temps,
         int n_timesteps,
@@ -336,9 +341,7 @@ public:
      * @brief True only if the last persistent solve ran every dispatch and read
      *        back every requested result.
      *
-     * The persistent solves return void and only log a failure, leaving the
-     * host buffers unchanged. An ice-stability accumulator left at zero reads as
-     * ice stable at the surface, so callers that carry it must check this.
+     * The same value the last persistent solve returned.
      */
     bool lastSolveOk() const noexcept { return last_solve_ok_; }
 

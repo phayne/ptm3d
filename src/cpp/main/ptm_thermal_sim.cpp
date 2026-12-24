@@ -2963,22 +2963,28 @@ static inline bool legacyRadiosityStaticAlbedo() {
     return legacy;
 }
 
+/// Set when a GPU thermal solve did not complete. A failed coupling re-thermal
+/// then stops the run instead of re-integrating its faces on the CPU.
+static std::atomic<bool> g_gpu_thermal_solve_failed{false};
+
 /**
- * @brief Stop the run when a GPU solve with the ice-stability accumulator did not complete.
+ * @brief Report a GPU thermal solve that did not complete.
  *
- * A failed dispatch, buffer or read-back leaves the batch's <E(z)> sums at
- * zero, which the depth solve would read as ice stable at the surface. There
- * is no correct value to substitute. std::_Exit is used because this runs on
- * pool worker threads.
+ * A failed dispatch, buffer or read-back leaves the batch's temperatures, and
+ * its ice-stability sums, at whatever the host buffers held, usually zero.
+ * There is no correct value to substitute, so the caller returns failure and
+ * the run stops before any product is written.
  *
- * @param where  Name of the step that failed, for the message
+ * @param where  Name of the solve that failed, for the message
+ * @return false, for the caller to return
  */
-[[noreturn]] [[maybe_unused]] static void iceAccumulatorFatal(const std::string& where) {
-    std::cerr << "[Ice stability] FATAL: " << where << " did not complete (see the "
-                 "[GPU Thermal] error above); its ice-stability sums were not read back "
-                 "and would be zeros, which read as ice stable at the surface. Stopping "
-                 "rather than writing ice_depth.bin." << std::endl;
-    std::_Exit(1);
+[[maybe_unused]] static bool gpuThermalSolveFailed(const std::string& where) {
+    g_gpu_thermal_solve_failed.store(true);
+    std::cerr << "[GPU Thermal] FATAL: " << where << " did not complete (see the "
+                 "[GPU Thermal] or [OpenCL Error] message above). Its faces have no "
+                 "temperatures, so the run stops and writes no temperature, statistics "
+                 "or ice-stability products." << std::endl;
+    return false;
 }
 
 // ---- Three-state environment flag -------------------------------------------
@@ -4827,8 +4833,9 @@ static void scoreSpinupCensusGpuBatch(thermal::EqSpinupCensus* census,
  * @param loc_column_face      Global facet index for the location column recorder, -1 for none
  * @param spinup_census        Spin-up census, or null
  * @return Surface temperature at each time [K]. Empty on empty input, NaN for a
- *         rejected warm start, 200 K after an exception or a wrong-size model
- *         output.
+ *         rejected warm start.
+ * @throws std::runtime_error if the column model fails or returns a wrong-size
+ *         output. No temperature is substituted, and callers stop the run.
  * @note fold_depth_map and spinup_census are set only by the two whole-mesh CPU
  * scalar drivers. The radiation-coupling re-thermal calls this function for a
  * subset of facets, and must neither add a second contribution to the
@@ -5059,23 +5066,20 @@ std::vector<double> runThermalModelWithMatchedTimes(
                 }
             }
         } else {
-            std::cerr << "ERROR: Unexpected thermal model output size: " 
-                      << model.T.rows() << "x" << model.T.cols() 
-                      << " (expected " << N << "xN_z)" << std::endl;
-            // 200 K placeholder, with the error above
-            std::fill(temps_out.begin(), temps_out.end(), 200.0);
+            throw std::runtime_error(
+                "the thermal model returned " + std::to_string(model.T.rows()) + " x " +
+                std::to_string(model.T.cols()) + " temperatures for " + std::to_string(N) +
+                " output times (latitude " + std::to_string(latitude) + " deg)");
         }
         
         return temps_out;
         
-    } catch (const std::exception& e) {
-        std::cerr << "Exception in thermal model: " << e.what() << std::endl;
+    } catch (const std::exception&) {
         // A facet that threw has no T(z) column. With a checkpoint requested it
         // is counted, so that the driver does not write the file.
         if (state && (state->in_column || state->out_column) && state->refusals)
             ++(*state->refusals);
-        temps_out.resize(N, 200.0);  // Default temperature
-        return temps_out;
+        throw;
     }
 }
 
@@ -6058,6 +6062,7 @@ bool runThermalModelsForAllFacesStreamed(
     thermal::ProgressBar progressBar(n_faces, "Thermal Simulation", 50, true);
 
     std::atomic<int> completed_faces{0};
+    std::atomic<bool> column_failed{false};   // a facet's column model failed
     std::atomic<bool> progress_done{false};
     JoiningThread progress_thread([&](){
         using namespace std::chrono_literals;
@@ -6119,13 +6124,22 @@ bool runThermalModelsForAllFacesStreamed(
                 st_ptr = &st;
             }
 
-            std::vector<double> temps = runThermalModelWithMatchedTimes(
-                face_flux, times, mesh->latitudes[f], config, /*equilibration_steps*/0,
-                face_qb, face_H, static_cast<long long>(f),
-                &seed_floor_faces, &anchor_census, st_ptr,
-                /*fold_depth_map=*/true,
-                /*loc_column_face=*/static_cast<long long>(f),
-                spinup_census.get());
+            std::vector<double> temps;
+            try {
+                temps = runThermalModelWithMatchedTimes(
+                    face_flux, times, mesh->latitudes[f], config, /*equilibration_steps*/0,
+                    face_qb, face_H, static_cast<long long>(f),
+                    &seed_floor_faces, &anchor_census, st_ptr,
+                    /*fold_depth_map=*/true,
+                    /*loc_column_face=*/static_cast<long long>(f),
+                    spinup_census.get());
+            } catch (const std::exception& e) {
+                #pragma omp critical
+                std::cerr << "ERROR: the thermal column of face " << f << " failed: "
+                          << e.what() << std::endl;
+                column_failed.store(true, std::memory_order_relaxed);
+                continue;
+            }
 
             if (ckpt.want_out && st.out_column) ckpt.scatterOut(f, st_out.data());
 
@@ -6162,6 +6176,11 @@ bool runThermalModelsForAllFacesStreamed(
               << std::fixed << std::setprecision(3)
               << (ms/1000.0) << " s (" << ms << " ms)" << std::endl;
 
+    if (column_failed.load()) {
+        std::cerr << "Error: at least one thermal column failed (see above). These faces "
+                     "have no temperatures, so the run stops." << std::endl;
+        return false;
+    }
     if (!ckpt.finish()) return false;
     if (!depthMapScalarGridCheckPassed("streamed CPU scalar")) return false;
 
@@ -12022,8 +12041,8 @@ struct CalibrationProbe {
  * @param pr   Probe grid, properties and budget
  * @param out  Receives the profile
  * @return 0 on success, 2 for invalid parameters, 3 if OpenCL cannot be
- *         initialized, 4 for a non-positive slope (timing noise), 6 if the
- *         probe exceeded its budget.
+ *         initialized, 4 for a non-positive slope (timing noise), 5 if a
+ *         probe solve did not complete, 6 if the probe exceeded its budget.
  */
 static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out) {
     using namespace gpu::opencl;
@@ -12070,17 +12089,25 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
     // Two-point fit wall(P) = overhead + P per_step separates the fixed cost of
     // a dispatch from the cost per time step. The slope includes transfers, so
     // the ceiling derived from it errs on the safe side.
+    // Wall time of one probe [s], or -1 if the solve did not complete
     auto run_probe = [&](int steps) -> double {
         solver.uploadInitialTemperature(T_initial);   // same start state each time
         std::vector<float> flux(static_cast<size_t>(steps) * nf, 5.0f);  // constant 5 W m^-2
         auto w0 = std::chrono::high_resolution_clock::now();
-        solver.solvePersistentAllTimesteps(flux, out_temps, steps,
-                                           static_cast<float>(pr.dt_output_s));
+        if (!solver.solvePersistentAllTimesteps(flux, out_temps, steps,
+                                                static_cast<float>(pr.dt_output_s)))
+            return -1.0;
         auto w1 = std::chrono::high_resolution_clock::now();
         return std::chrono::duration_cast<std::chrono::duration<double>>(w1 - w0).count();
     };
+    auto probe_failed = [](int steps) {
+        std::cerr << "[calibrate-gpu] the " << steps << "-step probe solve did not complete "
+                     "(see the [GPU Thermal] message above). No profile is written.\n";
+        return 5;
+    };
 
     double wall1 = run_probe(pr.probe_steps_1);
+    if (wall1 < 0.0) return probe_failed(pr.probe_steps_1);
     // If the smaller probe exceeded the budget, the larger one (4 times the
     // steps by default) would be worse, so stop here
     if (wall1 > pr.probe_budget_s) {
@@ -12092,6 +12119,7 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
         return 6;
     }
     double wall2 = run_probe(pr.probe_steps_2);
+    if (wall2 < 0.0) return probe_failed(pr.probe_steps_2);
 
     double per_step_s = (wall2 - wall1) /
                         static_cast<double>(pr.probe_steps_2 - pr.probe_steps_1);
@@ -13550,12 +13578,13 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             // interpolates toward over the same interval
             const std::vector<float> eq_next_frame = (equilibration_steps < total_time_steps)
                 ? prepare_flux(equilibration_steps, 1) : std::vector<float>();
-            solver.solvePersistentMultipleCycles(flux_eq, eq_output_discard,
-                                                 equilibration_steps, eq_dt, equil_cycles,
-                                                 nullptr, 0, -1,
-                                                 &eq_extrap, &batch_extrap_stats,
-                                                 /*depth*/ nullptr,
-                                                 eq_next_frame.empty() ? nullptr : &eq_next_frame);
+            if (!solver.solvePersistentMultipleCycles(flux_eq, eq_output_discard,
+                                                      equilibration_steps, eq_dt, equil_cycles,
+                                                      nullptr, 0, -1,
+                                                      &eq_extrap, &batch_extrap_stats,
+                                                      /*depth*/ nullptr,
+                                                      eq_next_frame.empty() ? nullptr : &eq_next_frame))
+                return gpuThermalSolveFailed("the whole-mesh GPU solve (equilibration), batch " + std::to_string(batch_idx));
             merge_extrap_stats(batch_extrap_stats);
             // Under gpu_rethermal: seed_series the surface temperatures of the
             // last equilibration pass are kept, as on the CPU paths, so the
@@ -13624,16 +13653,15 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 depth_io.accum_start = depth_local_two_phase_start;
                 depth_io.accum_end   = depth_local_two_phase_end;
             }
-            solver.solvePersistentMultipleCycles(flux_out, output_temps,
-                                                 output_steps, out_dt, 0,
-                                                 batch_avg_E_ptr,
-                                                 /*accum_start*/ 0,
-                                                 /*accum_end*/   output_steps,
-                                                 /*extrap*/ nullptr,
-                                                 /*extrap_stats*/ nullptr,
-                                                 depth_io_ptr);
-            if (batch_avg_E_ptr && !solver.lastSolveOk())
-                iceAccumulatorFatal("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
+            if (!solver.solvePersistentMultipleCycles(flux_out, output_temps,
+                                                      output_steps, out_dt, 0,
+                                                      batch_avg_E_ptr,
+                                                      /*accum_start*/ 0,
+                                                      /*accum_end*/   output_steps,
+                                                      /*extrap*/ nullptr,
+                                                      /*extrap_stats*/ nullptr,
+                                                      depth_io_ptr))
+                return gpuThermalSolveFailed("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
             depth_samples_this_batch = depthMapSamplesInCall(
                 depth_local_two_phase_start, depth_local_two_phase_end, output_steps);
         } else {
@@ -13658,12 +13686,13 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 std::vector<float> sp_discard;
                 // Each replay is followed by another, so the last interval of
                 // every cycle interpolates toward frame 0 (final_wraps)
-                solver.solvePersistentMultipleCycles(flux_all, sp_discard,
-                                                     total_time_steps, dt,
-                                                     sp_equil_cycles - 1,
-                                                     nullptr, 0, -1, nullptr, nullptr,
-                                                     /*depth*/ nullptr, /*flux_next*/ nullptr,
-                                                     /*final_wraps*/ true);
+                if (!solver.solvePersistentMultipleCycles(flux_all, sp_discard,
+                                                          total_time_steps, dt,
+                                                          sp_equil_cycles - 1,
+                                                          nullptr, 0, -1, nullptr, nullptr,
+                                                          /*depth*/ nullptr, /*flux_next*/ nullptr,
+                                                          /*final_wraps*/ true))
+                    return gpuThermalSolveFailed("the whole-mesh GPU solve (equilibration), batch " + std::to_string(batch_idx));
             }
             // Snapshot the state the output cycle starts from, as in the
             // two-phase branch
@@ -13697,16 +13726,15 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 depth_io.accum_start = g_depth_map.win_start;
                 depth_io.accum_end   = g_depth_map.win_end;
             }
-            solver.solvePersistentMultipleCycles(flux_all, output_temps,
-                                                 total_time_steps, dt, 0,
-                                                 batch_avg_E_ptr,
-                                                 /*accum_start*/ equilibration_steps,
-                                                 /*accum_end*/   total_time_steps,
-                                                 /*extrap*/ nullptr,
-                                                 /*extrap_stats*/ nullptr,
-                                                 depth_io_ptr);
-            if (batch_avg_E_ptr && !solver.lastSolveOk())
-                iceAccumulatorFatal("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
+            if (!solver.solvePersistentMultipleCycles(flux_all, output_temps,
+                                                      total_time_steps, dt, 0,
+                                                      batch_avg_E_ptr,
+                                                      /*accum_start*/ equilibration_steps,
+                                                      /*accum_end*/   total_time_steps,
+                                                      /*extrap*/ nullptr,
+                                                      /*extrap_stats*/ nullptr,
+                                                      depth_io_ptr))
+                return gpuThermalSolveFailed("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
             depth_samples_this_batch = depthMapSamplesInCall(
                 g_depth_map.win_start, g_depth_map.win_end, total_time_steps);
         }
@@ -14357,12 +14385,13 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
             // interpolates toward over the same interval
             const std::vector<float> eq_next_frame = (equilibration_steps < total_time_steps)
                 ? prepare_flux(equilibration_steps, 1) : std::vector<float>();
-            solver.solvePersistentMultipleCycles(flux_eq, eq_output_discard,
-                                                 equilibration_steps, eq_dt, equil_cycles,
-                                                 nullptr, 0, -1,
-                                                 &eq_extrap, &batch_extrap_stats,
-                                                 /*depth*/ nullptr,
-                                                 eq_next_frame.empty() ? nullptr : &eq_next_frame);
+            if (!solver.solvePersistentMultipleCycles(flux_eq, eq_output_discard,
+                                                      equilibration_steps, eq_dt, equil_cycles,
+                                                      nullptr, 0, -1,
+                                                      &eq_extrap, &batch_extrap_stats,
+                                                      /*depth*/ nullptr,
+                                                      eq_next_frame.empty() ? nullptr : &eq_next_frame))
+                return gpuThermalSolveFailed("the whole-mesh GPU solve (equilibration), batch " + std::to_string(batch_idx));
             merge_extrap_stats(batch_extrap_stats);
             // Under gpu_rethermal: seed_series the surface temperatures of the
             // last equilibration pass are kept, as on the CPU paths, so the
@@ -14428,16 +14457,15 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 depth_io.accum_start = depth_local_two_phase_start;
                 depth_io.accum_end   = depth_local_two_phase_end;
             }
-            solver.solvePersistentMultipleCycles(flux_out, output_temps,
-                                                 output_steps, out_dt, 0,
-                                                 batch_avg_E_ptr,
-                                                 /*accum_start*/ 0,
-                                                 /*accum_end*/   output_steps,
-                                                 /*extrap*/ nullptr,
-                                                 /*extrap_stats*/ nullptr,
-                                                 depth_io_ptr);
-            if (batch_avg_E_ptr && !solver.lastSolveOk())
-                iceAccumulatorFatal("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
+            if (!solver.solvePersistentMultipleCycles(flux_out, output_temps,
+                                                      output_steps, out_dt, 0,
+                                                      batch_avg_E_ptr,
+                                                      /*accum_start*/ 0,
+                                                      /*accum_end*/   output_steps,
+                                                      /*extrap*/ nullptr,
+                                                      /*extrap_stats*/ nullptr,
+                                                      depth_io_ptr))
+                return gpuThermalSolveFailed("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
             depth_samples_this_batch = depthMapSamplesInCall(
                 depth_local_two_phase_start, depth_local_two_phase_end, output_steps);
         } else {
@@ -14458,12 +14486,13 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 std::vector<float> sp_discard;
                 // Each replay is followed by another, so the last interval of
                 // every cycle interpolates toward frame 0 (final_wraps)
-                solver.solvePersistentMultipleCycles(flux_all, sp_discard,
-                                                     total_time_steps, dt,
-                                                     sp_equil_cycles - 1,
-                                                     nullptr, 0, -1, nullptr, nullptr,
-                                                     /*depth*/ nullptr, /*flux_next*/ nullptr,
-                                                     /*final_wraps*/ true);
+                if (!solver.solvePersistentMultipleCycles(flux_all, sp_discard,
+                                                          total_time_steps, dt,
+                                                          sp_equil_cycles - 1,
+                                                          nullptr, 0, -1, nullptr, nullptr,
+                                                          /*depth*/ nullptr, /*flux_next*/ nullptr,
+                                                          /*final_wraps*/ true))
+                    return gpuThermalSolveFailed("the whole-mesh GPU solve (equilibration), batch " + std::to_string(batch_idx));
             }
             if (post_eq_T_out) {
                 std::vector<float> batch_T_pre_out;
@@ -14495,16 +14524,15 @@ bool runThermalModelsForAllFaces_GPU_Persistent(
                 depth_io.accum_start = g_depth_map.win_start;
                 depth_io.accum_end   = g_depth_map.win_end;
             }
-            solver.solvePersistentMultipleCycles(flux_all, output_temps,
-                                                 total_time_steps, dt, 0,
-                                                 batch_avg_E_ptr,
-                                                 /*accum_start*/ equilibration_steps,
-                                                 /*accum_end*/   total_time_steps,
-                                                 /*extrap*/ nullptr,
-                                                 /*extrap_stats*/ nullptr,
-                                                 depth_io_ptr);
-            if (batch_avg_E_ptr && !solver.lastSolveOk())
-                iceAccumulatorFatal("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
+            if (!solver.solvePersistentMultipleCycles(flux_all, output_temps,
+                                                      total_time_steps, dt, 0,
+                                                      batch_avg_E_ptr,
+                                                      /*accum_start*/ equilibration_steps,
+                                                      /*accum_end*/   total_time_steps,
+                                                      /*extrap*/ nullptr,
+                                                      /*extrap_stats*/ nullptr,
+                                                      depth_io_ptr))
+                return gpuThermalSolveFailed("the whole-mesh GPU solve, batch " + std::to_string(batch_idx));
             depth_samples_this_batch = depthMapSamplesInCall(
                 g_depth_map.win_start, g_depth_map.win_end, total_time_steps);
         }
@@ -15250,9 +15278,10 @@ bool runThermalForSelectedFaces_GPU(
                 const std::vector<float> eq_flux = compose_block(0, equilibration_steps);
                 const std::vector<float> eq_next = compose_block(equilibration_steps, 1);
                 std::vector<float> eq_out;
-                solver.solvePersistentMultipleCycles(eq_flux, eq_out, equilibration_steps, eq_dt,
-                                                     rt_eq_passes - 1, nullptr, 0, -1, nullptr, nullptr,
-                                                     /*depth*/ nullptr, &eq_next);
+                if (!solver.solvePersistentMultipleCycles(eq_flux, eq_out, equilibration_steps, eq_dt,
+                                                          rt_eq_passes - 1, nullptr, 0, -1, nullptr, nullptr,
+                                                          /*depth*/ nullptr, &eq_next))
+                    return gpuThermalSolveFailed("the coupling re-thermal (equilibration), batch " + std::to_string(batch_idx));
                 if (eq_out.size() == static_cast<size_t>(equilibration_steps) * batch_n) {
                     for (size_t f = 0; f < batch_n; ++f) {
                         const int face_idx = face_indices[batch_start + f];
@@ -15271,10 +15300,11 @@ bool runThermalForSelectedFaces_GPU(
                 // cycle below is the last pass.
                 const std::vector<float> all_flux = compose_block(0, total_time_steps);
                 std::vector<float> discard;
-                solver.solvePersistentMultipleCycles(all_flux, discard, total_time_steps, dt_single,
-                                                     rt_eq_passes - 2, nullptr, 0, -1, nullptr, nullptr,
-                                                     /*depth*/ nullptr, /*flux_next*/ nullptr,
-                                                     /*final_wraps*/ true);
+                if (!solver.solvePersistentMultipleCycles(all_flux, discard, total_time_steps, dt_single,
+                                                          rt_eq_passes - 2, nullptr, 0, -1, nullptr, nullptr,
+                                                          /*depth*/ nullptr, /*flux_next*/ nullptr,
+                                                          /*final_wraps*/ true))
+                    return gpuThermalSolveFailed("the coupling re-thermal (equilibration), batch " + std::to_string(batch_idx));
             }
             rt_reeq_us += std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t_re0).count();
@@ -15355,12 +15385,13 @@ bool runThermalForSelectedFaces_GPU(
                 // Each cycle but the last wraps to frame 0. The last has no next
                 // frame here (output frame 0 is built below), so its final
                 // interval holds its flux.
-                solver.solvePersistentMultipleCycles(eq_flux, eq_discard,
-                                                     equilibration_steps, eq_dt,
-                                                     /*n_equil_cycles=*/0,
-                                                     nullptr, 0, -1, nullptr, nullptr,
-                                                     /*depth*/ nullptr, /*flux_next*/ nullptr,
-                                                     /*final_wraps*/ c + 1 < eq_indirect_cycles);
+                if (!solver.solvePersistentMultipleCycles(eq_flux, eq_discard,
+                                                          equilibration_steps, eq_dt,
+                                                          /*n_equil_cycles=*/0,
+                                                          nullptr, 0, -1, nullptr, nullptr,
+                                                          /*depth*/ nullptr, /*flux_next*/ nullptr,
+                                                          /*final_wraps*/ c + 1 < eq_indirect_cycles))
+                    return gpuThermalSolveFailed("the coupling re-thermal (equilibration), batch " + std::to_string(batch_idx));
                 if (gpu_inter_batch_pause_ms > 0) {
                     std::this_thread::sleep_for(
                         std::chrono::milliseconds(gpu_inter_batch_pause_ms));
@@ -15445,17 +15476,16 @@ bool runThermalForSelectedFaces_GPU(
             rt_depth.accum_end   = g_depth_map.win_end   - t_offset;
             rt_depth_ptr = &rt_depth;
         }
-        solver.solvePersistentMultipleCycles(flux_out, output_temps,
-                                             n_out, dt_out,
-                                             /*n_equil_cycles=*/0,
-                                             /*avg_E_inout*/ ice_acc ? &rt_avg_E : nullptr,
-                                             /*accum_start*/ ice_acc ? ice_accum_start : 0,
-                                             /*accum_end*/ ice_acc ? n_out : -1,
-                                             /*extrap*/ nullptr,
-                                             /*extrap_stats*/ nullptr,
-                                             rt_depth_ptr);
-        if (ice_acc && !solver.lastSolveOk())
-            iceAccumulatorFatal("the coupling re-thermal, batch " + std::to_string(batch_idx));
+        if (!solver.solvePersistentMultipleCycles(flux_out, output_temps,
+                                                  n_out, dt_out,
+                                                  /*n_equil_cycles=*/0,
+                                                  /*avg_E_inout*/ ice_acc ? &rt_avg_E : nullptr,
+                                                  /*accum_start*/ ice_acc ? ice_accum_start : 0,
+                                                  /*accum_end*/ ice_acc ? n_out : -1,
+                                                  /*extrap*/ nullptr,
+                                                  /*extrap_stats*/ nullptr,
+                                                  rt_depth_ptr))
+            return gpuThermalSolveFailed("the coupling re-thermal, batch " + std::to_string(batch_idx));
 
         // Ice stability: replace, never add. The solver strides its accumulator
         // by activeFaceCount(), not by its capacity. The pool sets that count to
@@ -28661,6 +28691,11 @@ int main(int argc, char** argv) {
                             sim_config.thermal.compute_ice_stability ? &ice_stability_accum
                                                                      : nullptr
                         );
+                        if (!gpu_success && g_gpu_thermal_solve_failed.load()) {
+                            std::cerr << "Error during the coupling re-thermal: a GPU thermal "
+                                         "solve did not complete. Stopping." << std::endl;
+                            return 1;
+                        }
                         if (!gpu_success) {
                             std::cerr << "  GPU thermal solver failed, falling back to CPU" << std::endl;
                             use_gpu_thermal_rerun = false;
@@ -28867,6 +28902,7 @@ int main(int argc, char** argv) {
                         // integrator is also the whole-mesh solver. Faces run in parallel.
                         thermal::ProgressBar rerun_progress(faces_to_rerun.size(), "Thermal re-run", 50, true);
                         std::atomic<int> rerun_completed{0};
+                        std::atomic<bool> rerun_failed{false};   // a facet's column model failed
 
                         // This call passes no per-face Qb, so with a heat-flow mask
                         // the selected faces are re-run at the scalar planet.Qb,
@@ -28891,29 +28927,38 @@ int main(int argc, char** argv) {
                             const double face_H = planet.face_H_overrides.empty()
                                                 ? -1.0
                                                 : planet.H_for_face(f);
-                            std::vector<double> new_temps = runThermalModelWithMatchedTimes(
-                                combined_flux[idx],
-                                times,
-                                latitude,
-                                thermal_config,
-                                equilibration_steps,
-                                /*Qb_override=*/-1.0,
-                                face_H,
-                                // The seed recorder and census stay off, since this
-                                // is a re-integration, not a new seed. The location
-                                // column recorder is on, so the depth CSV of these
-                                // faces matches their new surface temperatures.
-                                /*seed_record_face=*/-1,
-                                /*seed_floor_faces=*/nullptr,
-                                /*anchor_census=*/nullptr,
-                                /*state=*/nullptr,
-                                // The depth-map fold stays off: the map is a window
-                                // average, and folding again would add a second
-                                // contribution to iteration 0's. The depth CSV is a
-                                // per-frame series that is replaced, not accumulated.
-                                /*fold_depth_map=*/false,
-                                /*loc_column_face=*/static_cast<long long>(f)
-                            );
+                            std::vector<double> new_temps;
+                            try {
+                                new_temps = runThermalModelWithMatchedTimes(
+                                    combined_flux[idx],
+                                    times,
+                                    latitude,
+                                    thermal_config,
+                                    equilibration_steps,
+                                    /*Qb_override=*/-1.0,
+                                    face_H,
+                                    // The seed recorder and census stay off, since this
+                                    // is a re-integration, not a new seed. The location
+                                    // column recorder is on, so the depth CSV of these
+                                    // faces matches their new surface temperatures.
+                                    /*seed_record_face=*/-1,
+                                    /*seed_floor_faces=*/nullptr,
+                                    /*anchor_census=*/nullptr,
+                                    /*state=*/nullptr,
+                                    // The depth-map fold stays off: the map is a window
+                                    // average, and folding again would add a second
+                                    // contribution to iteration 0's. The depth CSV is a
+                                    // per-frame series that is replaced, not accumulated.
+                                    /*fold_depth_map=*/false,
+                                    /*loc_column_face=*/static_cast<long long>(f)
+                                );
+                            } catch (const std::exception& e) {
+                                #pragma omp critical
+                                std::cerr << "ERROR: the thermal column of face " << f << " failed in the "
+                                             "coupling re-thermal: " << e.what() << std::endl;
+                                rerun_failed.store(true, std::memory_order_relaxed);
+                                continue;
+                            }
 
                             #pragma omp critical
                             {
@@ -28929,6 +28974,11 @@ int main(int argc, char** argv) {
                             }
                         }
                         rerun_progress.finish();
+                        if (rerun_failed.load()) {
+                            std::cerr << "Error during the coupling re-thermal: at least one "
+                                         "thermal column failed (see above). Stopping." << std::endl;
+                            return 1;
+                        }
                     }
 
                     // Convergence check after the re-run: the largest change this
