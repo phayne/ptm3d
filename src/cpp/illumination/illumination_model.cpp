@@ -7773,24 +7773,6 @@ void IlluminationModel::configureGPURayTracingDevices(
     gpu_inter_batch_pause_ms_  = inter_batch_pause_ms;
 }
 
-void IlluminationModel::uploadMeshToGPU() {
-    if (!gpu_ray_pool_ || gpu_mesh_uploaded_) return;
-
-    // Does nothing. The GPU mesh upload happens in initializeScene.
-    gpu_mesh_uploaded_ = false;
-}
-
-IlluminationModel::GPURayTracerStats IlluminationModel::getGPURayTracerStats() const {
-    GPURayTracerStats stats;
-    if (gpu_ray_pool_) {
-        const auto agg = gpu_ray_pool_->getAggregatedStats();
-        stats.rays_traced    = agg.rays_traced;
-        stats.total_time_ms  = agg.total_time_ms;
-        stats.kernel_time_ms = agg.kernel_time_ms;
-    }
-    return stats;
-}
-
 std::vector<uint8_t> IlluminationModel::traceOccludedGPU(
     const std::vector<std::array<double, 3>>& origins,
     const std::vector<std::array<double, 3>>& directions)

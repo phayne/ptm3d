@@ -676,8 +676,6 @@ public:
         double total_time_ms = 0;
         double kernel_time_ms = 0;
     };
-    /// Counters of the GPU ray tracer (zero without a device pool).
-    GPURayTracerStats getGPURayTracerStats() const;
 #endif
 
     /// Illumination (direct plus reflected) [W m^-2] of facet face_idx at epoch time_idx, from the
@@ -1555,9 +1553,6 @@ private:
 
     // Initialize GPU BVH ray tracer
     bool initializeGPURayTracer();
-
-    // Upload mesh to GPU for ray tracing
-    void uploadMeshToGPU();
 
     // GPU-accelerated occlusion test (serialized, for compatibility)
     std::vector<uint8_t> traceOccludedGPU(

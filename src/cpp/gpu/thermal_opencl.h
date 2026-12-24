@@ -525,9 +525,6 @@ bool midpointGpuSubsteps(double dt_out, double planet_day, int* n_rule_out, int*
 /// True if at least one OpenCL platform is present.
 bool isOpenCLAvailable();
 
-/// Print every OpenCL platform and device, with memory and compute units.
-void printOpenCLInfo(std::ostream& out = std::cout);
-
 }  // namespace opencl
 }  // namespace gpu
 
