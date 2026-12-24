@@ -18,6 +18,13 @@
   file taken by a directory (`body_positions.csv`, `effective_albedo.bin`, `metadata.txt`) and
   a 1,024-byte file-size limit. Normal runs are unchanged.
 
+- **CPU scalar thermal: a failed absorbed-flux computation stops the run (exit code 1):** on the
+  scalar path (`--no-simd-batch`), when the absorbed flux could not be computed (input arrays of
+  the wrong size, or the flux composer failed), the error was printed and every facet was then
+  integrated with zero flux at every step. The run ended normally with all facets at the
+  geothermal floor, and exit code 0. The driver now checks the size of the flux array and stops
+  with exit code 1, as the SIMD path already did. Runs whose flux is computed are unchanged.
+
 - **GPU thermal: a solve that does not complete stops the run (exit code 1):** when a persistent
   GPU thermal solve returned early (no kernel, a buffer or kernel-argument failure, a failed
   OpenCL call that was only logged), the run used to carry on with the batch's temperatures at
