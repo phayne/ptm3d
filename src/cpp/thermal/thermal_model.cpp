@@ -44,9 +44,7 @@
 #define MIN_VECTORIZED_SIZE 10  // Minimum size for vectorized processing
 
 // Fast power computation helpers
-inline double pow2(double x) { return x * x; }
 inline double pow3(double x) { return x * x * x; }
-inline double pow4(double x) { double x2 = x * x; return x2 * x2; }
 
 // Debug face selection tracking (atomic for thread safety)
 static std::atomic<int> debug_face_counter{0};
@@ -468,39 +466,6 @@ bool Planet::loadAlbedoMap(const std::string& filename, bool verbose) {
     }
 }
 
-bool Planet::loadThermalInertiaMap(const std::string& filename, bool verbose) {
-    if (verbose) {
-        std::cout << "Loading thermal inertia map from " << filename << std::endl;
-    }
-    
-    try {
-        thermal_inertia_map = std::make_shared<ptm::SpatialMap>();
-        if (!thermal_inertia_map->loadFromFITS(filename)) {
-            std::cerr << "Error loading thermal inertia map: " 
-                      << thermal_inertia_map->getLastError() << std::endl;
-            thermal_inertia_map.reset();
-            return false;
-        }
-        
-        using_thermal_inertia_map = true;
-        
-        if (verbose) {
-            std::cout << "Thermal inertia map loaded, resolution: " 
-                      << thermal_inertia_map->getWidth() << "x" << thermal_inertia_map->getHeight() 
-                      << " pixels" << std::endl;
-            std::cout << "Thermal inertia range: " << thermal_inertia_map->getMin() 
-                      << " to " << thermal_inertia_map->getMax() << std::endl;
-        }
-        
-        return true;
-    } catch (const std::exception& e) {
-        std::cerr << "Exception loading thermal inertia map: " << e.what() << std::endl;
-        thermal_inertia_map.reset();
-        using_thermal_inertia_map = false;
-        return false;
-    }
-}
-
 double Planet::getAlbedo(double lon, double lat) const {
     if (using_albedo_map && albedo_map) {
         double map_value = albedo_map->getValue(lon, lat);
@@ -512,25 +477,6 @@ double Planet::getAlbedo(double lon, double lat) const {
     
     // Fall back to the global albedo if no map or value not found
     return albedo;
-}
-
-double Planet::getThermalInertia(double lon, double lat) const {
-    if (using_thermal_inertia_map && thermal_inertia_map) {
-        double map_value = thermal_inertia_map->getValue(lon, lat);
-
-        if (map_value != thermal_inertia_map->getMissingValue()) {
-            return map_value;
-        }
-    }
-
-    // Fallback without a map value, sqrt(k rho cp). This function is not called
-    // by the engine, and the expression is not a physical estimate: the k term
-    // is about 5000 W m^-1 K^-1 and cp0 alone can be negative.
-    double k = ks + 0.01 * pow3(80.0);
-    double rho_val = rhos;
-    double cp_val = cp0;
-
-    return std::sqrt(k * rho_val * cp_val);
 }
 
 double Planet::getAlbedoWithIncidence(double lon, double lat, double incidence_angle) const {
@@ -1797,44 +1743,6 @@ double Model::chooseAdaptiveDt(double target_time) {
     return std::max(1e-6, dt_try);
 }
 
-// The flux-event limits of chooseAdaptiveDt() applied to a given step. Not called.
-double Model::eventLimitedDt(double base_dt, double target_time) {
-    if (!config || !config->EVENT_AWARE_DT) return base_dt;
-    if (flux_times.size() < 2 || flux_values.size() != flux_times.size()) return base_dt;
-
-    double dt_out = base_dt;
-
-    const double dSdt = std::abs(estimateFluxDerivative(t));
-    if (dSdt > config->FLUX_DERIV_THRESH) {
-        double dt_event = std::max(config->MIN_EVENT_DT, config->FLUX_DQ_TARGET / dSdt);
-        double S_now = interpolateFlux(t);
-        if (std::abs(S_now) < 2.0 * config->FLUX_DQ_TARGET) {
-            dt_event = std::max(config->MIN_EVENT_DT, 0.5 * dt_event);
-        }
-        dt_out = std::min(dt_out, dt_event);
-    }
-
-    auto hi_it = std::lower_bound(flux_times.begin(), flux_times.end(), t);
-    size_t hi = (hi_it == flux_times.end()) ? flux_times.size()-1
-                                            : std::distance(flux_times.begin(), hi_it);
-    if (hi == 0) hi = 1;
-    if (hi < flux_times.size()) {
-        size_t lo = hi - 1;
-        double t1 = flux_times[hi];
-        double v0 = flux_values[lo], v1 = flux_values[hi];
-        double dQ = std::abs(v1 - v0);
-        if (dQ >= config->FLUX_DQ_TARGET) {
-            double to_knot = std::max(0.0, t1 - t);
-            dt_out = std::min(dt_out, std::max(config->MIN_EVENT_DT, to_knot));
-        }
-    }
-
-    double to_target = std::max(0.0, target_time - t);
-    if (to_target > 0.0) dt_out = std::min(dt_out, to_target);
-
-    return std::max(1e-6, dt_out);
-}
-
 // Slope of the flux series over the segment containing time [W m^-2 s^-1]
 double Model::estimateFluxDerivative(double time) {
     if (flux_times.size() < 2 || flux_values.size() != flux_times.size()) return 0.0;
@@ -2991,52 +2899,6 @@ void ThermalBatchSoA::advanceTimestepWithSource(double dt, const double* src) {
         for (int layer = 0; layer < n_layers; ++layer) {
             double& Tlf = T[layer * THERMAL_BATCH_SIZE + f];
             if (Tlf < T_geo) Tlf = T_geo;
-        }
-    }
-}
-
-// Batch grid, kc and rho from a depth grid, with H_val for all facets. Call
-// after initialize(), which sets n_faces and the material parameters. Not called.
-void initializeBatchGrid(ThermalBatchSoA& batch, const std::vector<double>& z_grid,
-                         const Planet& planet) {
-    // A grid taller than MAX_THERMAL_LAYERS stops the run rather than be truncated
-    if (static_cast<int>(z_grid.size()) > MAX_THERMAL_LAYERS) {
-        std::cerr << "\n[Thermal] FATAL: initializeBatchGrid() was given a " << z_grid.size()
-                  << "-layer z-grid, but the CPU SIMD batch solver (ThermalBatchSoA) can only "
-                     "hold " << MAX_THERMAL_LAYERS << " (MAX_THERMAL_LAYERS).\n"
-                     "  Refusing rather than silently truncating the grid." << std::endl;
-        std::exit(1);
-    }
-    batch.n_layers = static_cast<int>(z_grid.size());
-
-    for (int i = 0; i < batch.n_layers; ++i) {
-        batch.z[i] = z_grid[i];
-    }
-
-    // Exact differences of z with no minimum, as in the Profile constructor,
-    // so that the stencil, the depth-indexed properties and the GPU solver
-    // see the same column
-    for (int i = 0; i < batch.n_layers - 1; ++i) {
-        batch.dz[i] = z_grid[i+1] - z_grid[i];
-    }
-
-    // p_i and q_i (Hayne et al., 2017, Eq. A18), as in the Profile constructor
-    for (int i = 0; i < batch.n_layers - 2; ++i) {
-        double d3z_val = batch.dz[i+1] * batch.dz[i] * (batch.dz[i+1] + batch.dz[i]);
-        batch.g1[i] = 2.0 * batch.dz[i+1] / d3z_val;
-        batch.g2[i] = 2.0 * batch.dz[i] / d3z_val;
-    }
-
-    // kc and rho with depth (Hayne et al., 2017, Eqs. A2 and A5)
-    for (int layer = 0; layer < batch.n_layers; ++layer) {
-        double depth = batch.z[layer];
-        double depth_factor = std::exp(-depth / batch.H_val);
-        double kc_val = batch.k_d + (batch.k_s - batch.k_d) * depth_factor;
-        double rho_val = batch.rho_d + (batch.rho_s - batch.rho_d) * depth_factor;
-
-        for (int f = 0; f < batch.n_faces; ++f) {
-            batch.kc[layer * THERMAL_BATCH_SIZE + f] = kc_val;
-            batch.rho[layer * THERMAL_BATCH_SIZE + f] = rho_val;
         }
     }
 }

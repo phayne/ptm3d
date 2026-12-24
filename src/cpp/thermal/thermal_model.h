@@ -655,13 +655,11 @@ public:
         return H;
     }
     
-    // Load a map of albedo or thermal inertia, false if the file cannot be read
+    // Load a map of albedo, false if the file cannot be read
     bool loadAlbedoMap(const std::string& filename, bool verbose = true);
-    bool loadThermalInertiaMap(const std::string& filename, bool verbose = true);
 
     // Map values at longitude and latitude
     double getAlbedo(double lon, double lat) const;
-    double getThermalInertia(double lon, double lat) const;
 
     /**
      * @brief Bond albedo at solar incidence angle theta.
@@ -1027,7 +1025,6 @@ protected:
     double last_surface_T = std::numeric_limits<double>::quiet_NaN();
     double chooseAdaptiveDt(double target_time); // compute next dt considering stability/accuracy
     double estimateFluxDerivative(double time);          // finite-difference dQ/dt from series
-    double eventLimitedDt(double base_dt, double target_time); // clamp dt when |dQ/dt| is large
 };
 
 // Function to automatically optimize grid parameters based on physical properties
@@ -1177,8 +1174,6 @@ struct ThermalBatchSoA {
 
 // Steps of the batch solver. advanceTimestep() calls, in order: material
 // properties, surface balance, tridiagonal assembly, solve, bottom boundary.
-void initializeBatchGrid(ThermalBatchSoA& batch, const std::vector<double>& z_grid,
-                         const Planet& planet);
 void updateMaterialPropertiesBatchSIMD(ThermalBatchSoA& batch);
 void buildTridiagonalSystemBatch(ThermalBatchSoA& batch, double dt);
 void solveThomasBatchSIMD(ThermalBatchSoA& batch);

@@ -34,6 +34,10 @@
   is checked against the 1.5 x threshold bound that the limit guarantees, because with the
   shorter hops it overshoots by 1.6 x, not the 2 x it was required to reach before.
 
+- **Removed: unused functions of the thermal solver:** four functions no code calls
+  (`Planet::loadThermalInertiaMap` and `getThermalInertia`, `Model::eventLimitedDt`,
+  `initializeBatchGrid`), two unused accessors and two file-scope helpers. Results are unchanged.
+
 - **Beamed emission: micro-facets weighted by their true area (changes results with
   `radiation.beaming: true`):** the directional emission factor chi of the Smith (1967) roughness
   model averaged over the slope distribution without the factor sqrt(1 + p^2 + q^2), the true
