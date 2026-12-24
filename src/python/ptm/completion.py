@@ -420,6 +420,7 @@ class _Group:
 
     prefix: str                         # '' for the run, 'chunk_NNN/' for a chunk
     stats_dir: Path
+    subsurface_stats: bool              # read the subsurface statistics too
     frames: Dict[str, List[int]]        # field -> sampled steps of the run
     written: Dict[str, int]             # field -> frames the group holds
 
@@ -427,7 +428,7 @@ class _Group:
 def _groups(run) -> List[_Group]:
     """The run as one group, or one group per chunk plus the run's own statistics."""
     kelvin = [spec for spec in run.fields() if spec.units == "K" and spec.steps]
-    whole = _Group("", run.path / "statistics",
+    whole = _Group("", run.path / "statistics", True,
                    {spec.name: sample_steps(spec.steps) for spec in kelvin},
                    {spec.name: len(spec.steps) for spec in kelvin})
     if run.layout != "chunked":
@@ -441,7 +442,8 @@ def _groups(run) -> List[_Group]:
             if inside:
                 frames[spec.name] = sorted({inside[0], inside[-1]})
                 written[spec.name] = len(inside)
-        groups.append(_Group(f"{seg.path.name}/", seg.path / "statistics", frames, written))
+        groups.append(_Group(f"{seg.path.name}/", seg.path / "statistics", False, frames,
+                             written))
     if whole.stats_dir.is_dir():
         groups.append(whole)
     return groups
@@ -494,9 +496,15 @@ def legacy_checks(run) -> LegacyChecks:
 
     A chunked run is checked chunk by chunk, since each chunk was written by
     its own run of the engine and a failure is confined to it: each chunk's
-    statistics and the first and last frame it holds of each temperature
-    field, then the run's own statistics, if merged, with frames sampled
-    over the whole run.
+    surface temperature statistics and the first and last frame it holds of
+    each temperature field, then the run's own statistics, if merged, with
+    frames sampled over the whole run. A failure that shows in a chunk can
+    show again in the merged statistics, under the run's own label.
+
+    The per-facet rules lose power where a run or chunk has one step: its
+    minimum, maximum and mean are then that step's value, so the 50 K and
+    200 K rules come down to one exact match in float32, expected on a
+    fraction of a facet of a 2.4 million facet mesh.
 
     Parameters
     ----------
@@ -509,13 +517,17 @@ def legacy_checks(run) -> LegacyChecks:
 
     Notes
     -----
-    Cost: each temperature statistic, and up to :data:`SAMPLED_FRAMES` frames
-    of each temperature field spread evenly over its steps (first and last
-    included), plus, for a chunked run, each chunk's temperature statistics
-    and two frames per chunk and field. Each file is ``4 * n_faces`` bytes.
-    A 2.4 million facet single run with surface temperature only reads 11
-    files, about 105 MB; each chunk adds 5 files, about 48 MB. Frames not
-    sampled are not read, so a fill confined to steps between the samples is
+    Cost: each temperature statistic (three per depth with subsurface
+    maps), and up to :data:`SAMPLED_FRAMES` frames of each temperature field
+    spread evenly over its steps (first and last included); for a chunked
+    run, also each chunk's three surface temperature statistics and two
+    frames per chunk and temperature field. Each file is ``4 * n_faces``
+    bytes. A 2.4 million facet single run with surface temperature only
+    reads 11 files, about 105 MB, in 0.1 to 0.3 s from a local disk. Each
+    chunk adds 5 files, about 48 MB, so a run of 20 chunks reads about 1 GB,
+    and files kept only in a cloud folder are downloaded to be read. The
+    checks run on the first temperature read of the run. Frames not sampled
+    are not read, so a fill confined to steps between the samples is
     missed, and the frame rules say "every sampled frame", not every frame.
     No rule detects a failed solve that left plausible values behind.
     """
@@ -561,7 +573,8 @@ def legacy_checks(run) -> LegacyChecks:
                  if group.stats_dir.is_dir() else [])
         for name in names:
             match = _KELVIN_STAT_RE.match(name)
-            if match is None:
+            if match is None or (match.group(1) != "temperature"
+                                 and not group.subsurface_stats):
                 continue
             values = values_of(group.stats_dir / name, "statistics file")
             if values is None:
@@ -661,8 +674,16 @@ def legacy_checks(run) -> LegacyChecks:
                 "fill_200K", f"{p}temperature", k,
                 f"{p}temperature: {_faces_text(k, n)} exactly 200 K in {basis}"))
 
-    head = ("Checks for a run without a completion record (heuristics; "
-            f"read {'; '.join(read) or 'nothing'})")
+    if run.layout == "chunked":
+        chunks = len(run.segments)
+        merged = (run.path / "statistics").is_dir()
+        summary = (f"read the temperature statistics and up to 2 frames per temperature "
+                   f"field of each of {chunks} chunks"
+                   + (", and the run's merged statistics with sampled frames" if merged
+                      else "; the run has no merged statistics"))
+    else:
+        summary = f"read {'; '.join(read) or 'nothing'}"
+    head = f"Checks for a run without a completion record (heuristics; {summary})"
     if not_read:
         head += f"; could not read {'; '.join(not_read)}"
     if findings:

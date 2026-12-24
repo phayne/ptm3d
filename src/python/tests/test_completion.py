@@ -509,16 +509,27 @@ def test_chunked_run_checks_each_chunk(tmp):
     assert by_rule["fill_50K"].n_faces == batch.size
     assert "chunk_006/statistics/temperature_min.bin" in found.text
     assert "chunk_003/statistics/temperature_avg.bin" in found.read
+    # The heading summarizes the reads of a chunked run; the list is in .read
+    assert "of each of 10 chunks; the run has no merged statistics" in found.text
+    assert "chunk_003/statistics" not in found.text and len(found.text) < 1500
     # The other chunks are clean
     assert all(f.where.startswith("chunk_006") for f in found.findings), found.text
 
 
 def test_chunked_run_without_signs_reads_each_chunk(tmp):
     root = chunked_legacy_run(tmp, chunk_steps=(3, 4), run_stats=True)
+    # Subsurface statistics are read for the run, not per chunk
+    for folder in (root, root / "chunk_000"):
+        for moment in ("min", "max", "avg"):
+            write_frame(folder / "statistics" / f"temperature_z5p000m_{moment}.bin",
+                        np.full(N_FACES, 250.0, dtype=np.float32))
     found = open_quiet(root)[0].legacy_checks()
     assert found.findings == (), found.text
     assert "chunk_001: temperature: 2 of 4 frames" in found.read
     assert "statistics/temperature_min.bin" in found.read
+    assert "statistics/temperature_z5p000m_min.bin" in found.read
+    assert "chunk_000/statistics/temperature_z5p000m_min.bin" not in found.read
+    assert "and the run's merged statistics with sampled frames" in found.text
     assert "does not show that the solve completed" in found.text
 
 
