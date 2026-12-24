@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Output files: the remaining product writers are checked (exit code 1 on a failed write):**
+  after the earlier change to output writes, several writers still wrote in place and did not
+  check the final flush. A failed or short write of `statistics/effective_albedo.bin` or
+  `body_positions.csv` left the file truncated (a full disk cut `effective_albedo.bin` to 1,023
+  of 1,280 values) or missing, and the run exited 0 with `run_complete.txt`. These are now
+  written to `<name>.partial` and renamed only when complete: `effective_albedo.bin`,
+  `body_positions.csv`, the stride-path `metadata.txt`, the per-location CSVs, the raw
+  statistics (`statistics/_raw/`), the indirect-band frames and the band entry rewritten into
+  `metadata.txt`, the thermal VTK file, and the raw ice-stability files. A failure removes the
+  partial file, names the path and the system error, and the run exits with code 1 (the
+  location and ice products through their existing exit codes). The ice-retention products,
+  the shadow-depth maps and the mesh VTK files now check the write after closing the file and
+  remove a file that was not written in full. `scripts/test_output_write_failure.py` adds a
+  file taken by a directory (`body_positions.csv`, `effective_albedo.bin`, `metadata.txt`) and
+  a 1,024-byte file-size limit. Normal runs are unchanged.
+
+- **CPU scalar thermal: a failed absorbed-flux computation stops the run (exit code 1):** on the
+  scalar path (`--no-simd-batch`), when the absorbed flux could not be computed (input arrays of
+  the wrong size, or the flux composer failed), the error was printed and every facet was then
+  integrated with zero flux at every step. The run ended normally with all facets at the
+  geothermal floor, and exit code 0. The driver now checks the size of the flux array and stops
+  with exit code 1, as the SIMD path already did. Runs whose flux is computed are unchanged.
+
+- **Tests: the check that stops a run with a missing temperature is unit-tested:** the check that
+  runs before frames and statistics are written (`temperatureWindowComplete`) moves unchanged
+  from the driver to `src/cpp/main/temperature_window.h`. New test `test_temperature_window`,
+  run in CI, confirms that 0 K, NaN, an infinite or a negative value, and a series that ends
+  inside the window each stop the export, and that a complete window passes. No change to the
+  compiled engine's behavior.
+
 - **GPU thermal: a solve that does not complete stops the run (exit code 1):** when a persistent
   GPU thermal solve returned early (no kernel, a buffer or kernel-argument failure, a failed
   OpenCL call that was only logged), the run used to carry on with the batch's temperatures at
