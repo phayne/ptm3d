@@ -14,6 +14,11 @@ interpolation. The map view is equirectangular in latitude and east longitude
 for a body-centered mesh. The plan view is an orthographic projection onto
 the plane tangent to the surface at the mesh center, for a local mesh, with
 distances east and north of that center.
+
+The record and the caption give the run's completion state
+(:attr:`ptm.runs.Run.completion`). A run whose completion marker records
+that it did not finish, or that holds a partial file, is refused unless
+``allow_incomplete=True`` is passed.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ import numpy as np
 from . import __version__
 from . import plots
 from . import results
+from . import completion as _completion
 from . import runs
 
 __all__ = [
@@ -109,6 +115,27 @@ class ExportResult:
 def _as_run(run: Union[runs.Run, str, os.PathLike]) -> runs.Run:
     """A Run, opening a folder when given a path."""
     return run if isinstance(run, runs.Run) else runs.open(run)
+
+
+#: Completion states of a run that an export refuses unless asked to make it.
+REFUSED_STATES = (_completion.NOT_COMPLETE, _completion.INTERRUPTED)
+
+
+def _completion_record(run: runs.Run, allow_incomplete: bool) -> Dict[str, Any]:
+    """The run's completion state for the record, refusing a run that did not finish.
+
+    A run whose marker records that it did not finish, or with a partial
+    file, is refused unless ``allow_incomplete``; the caption and the record
+    then say so.
+    """
+    done = run.completion
+    if done.state in REFUSED_STATES and not allow_incomplete:
+        raise runs.RunIncompleteError(
+            f"{done.text}. A figure or movie of a run not recorded as complete is made "
+            f"only with allow_incomplete=True, and its caption and provenance record "
+            f"then say so.")
+    return {"state": done.state, "complete": done.complete, "text": done.text,
+            "engines": list(done.engines)}
 
 
 def _sha256_file(path: Path) -> str:
@@ -191,14 +218,39 @@ def _axis_text(label: str, units: Optional[str], plain: bool = False) -> str:
     return f"{label} ({table.get(units, units)})"
 
 
-def _fill_note(units: Optional[str], stat: Optional[str]) -> str:
-    """Sentence on the engine's unmarked fill values for a field."""
+#: Added to the title of a figure or movie made with allow_incomplete=True.
+INCOMPLETE_TITLE_MARK = "(run NOT complete)"
+
+
+def _marked_title(text: str, done: Dict[str, Any]) -> str:
+    """The title, marked when the run's record says it did not finish."""
+    if done["state"] not in REFUSED_STATES:
+        return text
+    return f"{text} {INCOMPLETE_TITLE_MARK}" if text else INCOMPLETE_TITLE_MARK
+
+
+def _fill_note(units: Optional[str], stat: Optional[str],
+               done: Optional[Dict[str, Any]] = None) -> str:
+    """Sentence on the engine's unmarked fill values for a field.
+
+    For a run recorded as complete, the temperature sentence names the
+    run's engine and says which engines write no placeholder. For any other
+    run it says what older engines wrote.
+    """
+    if units == "K" and done is not None and done["complete"]:
+        return (f"The run records that it finished (engine {', '.join(done['engines'])}). "
+                f"Engines built from the main branch since fc531c7 write no placeholder "
+                f"temperature; a build of 209774d before that merge could.")
     if units == "K" and stat is None:
-        return ("A temperature that is missing, not finite, below 0 or above "
-                "10000 K is written as 50 K and is not marked.")
+        return ("An engine without the completion record wrote 50 K, unmarked, for a "
+                "temperature that was missing, not finite, at or below 0 K or at or "
+                "above 10000 K, and 200 K at every step for a failed CPU column.")
     if units == "K":
-        return ("Temperature statistics are computed from the temperatures "
-                "before the 50 K fill of the frames and do not hold it.")
+        return ("Temperature statistics of an engine without the completion record "
+                "were computed from the values the solve left, without a check: 0 K "
+                "where a GPU batch failed or a streamed step was missing, 50 K where a "
+                "CPU facet failed or an in-memory step was missing, 200 K for a failed "
+                "CPU column, and a NaN or infinite mean where a value was not finite.")
     if units == "W/m^2":
         return ("A missing flux is written as 0 and is not marked, so it "
                 "cannot be told from a facet in shadow.")
@@ -586,8 +638,12 @@ def _utc_text(utc: str) -> str:
 
 def _caption(what: str, view_record: Dict[str, Any], lo: float, hi: float,
              limits_source: str, counts: Dict[str, int], units: Optional[str],
-             stat: Optional[str] = None, extra: str = "") -> str:
-    """Caption draft: what is drawn, how, and its limits."""
+             stat: Optional[str] = None, extra: str = "",
+             done: Optional[Dict[str, Any]] = None) -> str:
+    """Caption draft: what is drawn, how, its limits, and the run's completion record."""
+    complete = bool(done and done["complete"])
+    record = "" if done is None or complete else f" Completion record: {done['text']}."
+    note = _fill_note(units, stat, done)
     unit_text = f" {_UNIT_PLAIN.get(units, units)}" if units else ""
     if view_record["view"] == "map":
         how = ("Equirectangular map in planetocentric latitude and east "
@@ -624,8 +680,8 @@ def _caption(what: str, view_record: Dict[str, Any], lo: float, hi: float,
         f"engine wrote, with no interpolation. Where facets are smaller than a "
         f"pixel, each pixel shows the last facet drawn over it, so an extreme "
         f"on a facet smaller than a pixel can be hidden. {scale} The color "
-        f"scale has {levels} levels.{gray} {_fill_note(units, stat)}{fill}"
-        f"{extra}\n")
+        f"scale has {levels} levels.{gray} {note}{fill}"
+        f"{extra}{record}\n")
 
 
 # --- public functions ---------------------------------------------------------------
@@ -636,7 +692,7 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
            view: Optional[str] = None, cmap: Optional[str] = None,
            limits: Optional[Sequence[float]] = None, title: Optional[str] = None,
            width_in: Optional[float] = None, dpi: int = 200,
-           overwrite: bool = False) -> ExportResult:
+           overwrite: bool = False, allow_incomplete: bool = False) -> ExportResult:
     """Figure of one field of a run, as PNG and PDF, with provenance and caption.
 
     The figure holds the field drawn facet by facet, axes with units, a
@@ -680,6 +736,12 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
         inch]. Default 200.
     overwrite : bool, optional
         Replace existing files. Default False, which raises instead.
+    allow_incomplete : bool, optional
+        Make the figure of a run whose completion marker records that it did
+        not finish, or that holds a partial file. Default False, which
+        raises instead. The title of such a figure ends with "(run NOT
+        complete)", also when ``title`` is empty. The caption and the record
+        give the run's completion state in every case.
 
     Returns
     -------
@@ -688,6 +750,9 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
 
     Raises
     ------
+    ptm.runs.RunIncompleteError
+        If the run is not recorded as complete and its marker or a partial
+        file says it did not finish, and ``allow_incomplete`` is False.
     ValueError
         For an invalid view, limits or ``stat``, for neither or both of
         ``step`` and ``stat``, or for a plan view of a mesh reaching more than
@@ -704,6 +769,7 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
     if stat is not None and stat not in FIGURE_STATS:
         raise ValueError(f"stat must be one of {FIGURE_STATS}, got {stat!r}")
     run = _as_run(run)
+    done = _completion_record(run, allow_incomplete)
     stem = _stem(path, (".png", ".pdf"))
     outputs = [stem.with_name(stem.name + s) for s in
                (".png", ".pdf", ".caption.md", ".provenance.json")]
@@ -734,6 +800,7 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
         scene = _scene(run, view, cmap, units, _axis_text(label, units), lo, hi,
                        values, width_in, values[np.isfinite(values)])
         text = default_title if title is None else title
+        text = _marked_title(text, done)
         if text:
             scene.ax.set_title(text)
         pubstyle.save(scene.fig, outputs[0], dpi=dpi)
@@ -744,21 +811,22 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
     fill = counts.pop("n_at_50K")
     counts["n_at_fill"] = fill if (units == "K" and stat is None) else None
     outputs[2].write_text(_caption(what, scene.view_record, lo, hi,
-                                   limits_source, counts, units, stat))
+                                   limits_source, counts, units, stat, done=done))
     record = {
         "schema": "ptm-export-figure-1",
         "call": {"function": "ptm.export.figure", "field": field,
                  "step": step, "stat": stat, "view": view, "cmap": cmap,
                  "limits": None if limits is None else [float(x) for x in limits],
-                 "title": title, "width_in": width_in, "dpi": dpi},
+                 "title": title, "width_in": width_in, "dpi": dpi,
+                 "allow_incomplete": allow_incomplete},
         "software": _software(),
-        "run": _run_record(run),
+        "run": dict(_run_record(run), completion=done),
         "time": time_record,
         "inputs": [_input_record(run, source)],
         "inputs_context": _context_record(run, scene.view_record),
         "rendered": dict(scene.view_record, limits=[lo, hi],
                          limits_source=limits_source, label=label, units=units,
-                         **counts),
+                         title=text, **counts),
         "outputs": {p.name: _sha256_file(p) for p in outputs[:3]},
     }
     _write_json(outputs[3], record)
@@ -782,7 +850,7 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
               fps: float = 10.0, *, view: Optional[str] = None,
               cmap: Optional[str] = None, limits: Optional[Sequence[float]] = None,
               width_in: Optional[float] = None, dpi: int = 150,
-              overwrite: bool = False) -> ExportResult:
+              overwrite: bool = False, allow_incomplete: bool = False) -> ExportResult:
     """MP4 movie of one field of a run over a sequence of output steps.
 
     Each step is one movie frame, drawn as :func:`figure` draws it, with one
@@ -805,7 +873,7 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
         Output path without a suffix, or ending in ``.mp4``.
     fps : float, optional
         Movie frames per second. Default 10.
-    view, cmap, width_in, overwrite
+    view, cmap, width_in, overwrite, allow_incomplete
         As for :func:`figure`.
     limits : (float, float), optional
         Color limits. Default: the smallest and largest finite values over
@@ -822,6 +890,8 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
     ------
     MissingDependencyError
         If imageio-ffmpeg is not installed. Nothing is written.
+    ptm.runs.RunIncompleteError
+        As for :func:`figure`.
     ExportError
         If the movie does not hold one frame per step. The file is left as
         ``<path>.partial.mp4`` for inspection and the movie is not written.
@@ -835,6 +905,7 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
     if not fps > 0:
         raise ValueError(f"fps must be positive, got {fps!r}")
     run = _as_run(run)
+    done = _completion_record(run, allow_incomplete)
     stem = _stem(path, (".mp4",))
     movie = stem.with_name(stem.name + ".mp4")
     partial = stem.with_name(stem.name + ".partial.mp4")
@@ -872,7 +943,8 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
         h_px = 2 * int(round(scene.fig.get_figheight() * dpi / 2.0))
         scene.fig.set_size_inches(w_px / dpi, h_px / dpi)
         scene.fig.set_dpi(dpi)
-        title = scene.ax.set_title(f"{label}, {_utc_text(run.times().utc[steps[0]])}")
+        title = scene.ax.set_title(_marked_title(
+            f"{label}, {_utc_text(run.times().utc[steps[0]])}", done))
         scene.fig.tight_layout()
         writer = ffmpeg.write_frames(
             str(partial), (w_px, h_px), fps=fps, codec="libx264",
@@ -885,7 +957,7 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
                 for key, n in _counts(values, lo, hi).items():
                     totals[key] += n
                 scene.collection.set_array(np.ma.masked_invalid(values[scene.facet]))
-                title.set_text(f"{label}, {_utc_text(run.times().utc[s])}")
+                title.set_text(_marked_title(f"{label}, {_utc_text(run.times().utc[s])}", done))
                 scene.fig.canvas.draw()
                 rgba = np.asarray(scene.fig.canvas.buffer_rgba())
                 if rgba.shape[:2] != (h_px, w_px):
@@ -911,16 +983,17 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
             f"{fps:g} frames per second.")
     outputs[1].write_text(_caption(
         what, scene.view_record, lo, hi, limits_source, totals, units,
-        extra=" One color scale serves every frame. Counts of facets are summed over frames."))
+        extra=" One color scale serves every frame. Counts of facets are summed over frames.",
+        done=done))
     record = {
         "schema": "ptm-export-animation-1",
         "call": {"function": "ptm.export.animation", "field": field,
                  "steps": [int(s) for s in steps], "fps": fps, "view": view,
                  "cmap": cmap,
                  "limits": None if limits is None else [float(x) for x in limits],
-                 "width_in": width_in, "dpi": dpi},
+                 "width_in": width_in, "dpi": dpi, "allow_incomplete": allow_incomplete},
         "software": dict(_software(), imageio_ffmpeg=ffmpeg.__version__),
-        "run": _run_record(run),
+        "run": dict(_run_record(run), completion=done),
         "time": {"first_utc": times.utc[steps[0]], "last_utc": times.utc[steps[-1]]},
         "inputs": inputs,
         "inputs_context": _context_record(run, scene.view_record),
