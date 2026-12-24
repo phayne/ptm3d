@@ -64,7 +64,7 @@ namespace ptm {
  */
 class IlluminationModel {
 public:
-    /// @param debug_output  Print debug messages (see setDebugOutput()).
+    /// @param debug_output  Print debug messages.
     IlluminationModel(bool debug_output = false);
     /// Prints the rise-epsilon filter audit if it was enabled and releases Embree. SPICE kernels
     /// stay loaded for the rest of the process (see initialize_spice()).
@@ -86,10 +86,6 @@ public:
      *       whole patch.
      */
     void setHorizonCull(bool enable) { use_horizon_cull_ = enable; }
-    /// Skyline slack [deg] for setHorizonCull() (default 0.25).
-    void setHorizonSlackDeg(double deg) { horizon_slack_deg_ = deg; }
-    /// Skyline grid cell as a multiple of the median facet spacing (default 1).
-    void setHorizonCellScale(double s) { horizon_cell_scale_ = s; }
 
     /**
      * @brief Topological self-skip for the direct-solar shadow ray (default off).
@@ -246,16 +242,6 @@ public:
         target_body_id_ = getSpiceIdForBody(body_name);
     }
 
-    /// SPICE metakernel file to load in initialize_spice().
-    void setMetaKernel(const std::string& filename) {
-        meta_kernel_filename_ = filename;
-    }
-
-    /// SPICE metakernel file name.
-    std::string getMetaKernel() const {
-        return meta_kernel_filename_;
-    }
-
     /**
      * @brief Set the primary body by SPICE name ("JUPITER", "EARTH", "SATURN", "MARS", or "SUN" for none).
      *
@@ -307,9 +293,6 @@ public:
      * @param body  Orbit, spin state and ephemeris source of the body
      */
     void setGenericBody(const orbital::GenericBody& body);
-
-    /// True if positions come from Keplerian propagation (a generic body with a Keplerian ephemeris).
-    bool isKeplerian() const { return use_keplerian_; }
 
     /// True if the body has a primary (a satellite), false for a heliocentric body.
     bool hasPrimaryBody() const { return has_primary_body_; }
@@ -498,10 +481,6 @@ public:
         bool        coverage_checked = false; // checkSpkCoverage() was called
         bool        window_covered   = false;
     };
-    /// The fallback and coverage record.
-    const EphemerisFallbackReport& ephemerisFallbackReport() const {
-        return ephemeris_report_;
-    }
 
     /**
      * @brief Check that the loaded SPK covers the target body over the run window.
@@ -537,13 +516,8 @@ public:
         return primary_ir_values_;
     }
 
-    /// (ephemeris time [s], primary IR irradiance [W m^-2]) at every epoch for one facet.
-    std::vector<std::pair<double, double>> getPrimaryIRFluxForFace(int face_idx) const;
-
     /// Include sunlight reflected by the primary (default true).
     void setIncludePrimaryReflection(bool include) { include_primary_reflection_ = include; }
-    /// True if sunlight reflected by the primary is included.
-    bool getIncludePrimaryReflection() const { return include_primary_reflection_; }
 
     /**
      * @brief Select the phase law of the light reflected by the primary (illumination.primary_phase_function).
@@ -605,9 +579,6 @@ public:
     /// Primary-reflected irradiance [W m^-2], flat [face * time_steps + t]. Empty when chunked.
     const std::vector<double>& getPrimaryReflectedValues() const { return primary_reflected_values_; }
 
-    /// Print debug messages.
-    void setDebugOutput(bool enabled) { debug_output_enabled_ = enabled; }
-
     /// Show the progress bar of the illumination loop (default true).
     void setShowProgress(bool show) { show_progress_ = show; }
 
@@ -664,11 +635,6 @@ public:
      * @param path  Cache file, empty for none
      */
     void setBVHCacheFile(const std::string& path) { bvh_cache_file_ = path; }
-    /// BVH cache file, empty if none.
-    const std::string& getBVHCacheFile() const { return bvh_cache_file_; }
-
-    /// True if GPU ray tracing is enabled.
-    bool isGPURayTracingEnabled() const { return use_gpu_ray_tracer_; }
 
     /// Counters of the GPU ray tracer, summed over devices.
     struct GPURayTracerStats {
@@ -1043,20 +1009,13 @@ private:
     bool batches_being_processed_ = false;
     
     // Ray batch handling methods
-    void initRayBatch();
     void initRayBatchCollection();
-    size_t addRayToBatch(const std::array<double, 3>& origin, const std::array<double, 3>& direction);
-    void processRayBatches();
-    void processRayBatch();
-    bool getRayHitResult(size_t batch_index);
 
     // Shadow flux calculation parameters
     bool enable_shadow_flux_ = false;
     double crater_diameter_depth_ratio_ = 8.0;  // D = diameter/depth (>1)
     double body_albedo_ = 0.1;  // Will be set from body parameters
     double body_emissivity_ = 0.98;  // Will be set from body parameters
-    
-    void printSIMDInfoTemporary();
     
     // Default target and primary bodies
     std::string target_body_name_ = "EUROPA";       // Default target body
@@ -1129,16 +1088,6 @@ private:
     std::vector<int> intersectsFirst(
         const std::vector<std::array<double, 3>>& origins,
         const std::vector<std::array<double, 3>>& directions);
-    std::vector<int> intersectsFirstSIMD(
-        const std::vector<std::array<double, 3>>& origins,
-        const std::vector<std::array<double, 3>>& directions);
-    std::vector<int> intersectsFirstAVX512(
-        const std::vector<std::array<double, 3>>& origins,
-        const std::vector<std::array<double, 3>>& directions);
-    std::vector<int> traceRays(
-        const std::vector<std::array<double, 3>>& origins,
-        const std::vector<std::array<double, 3>>& directions);
-    bool isAVX512Supported();
     double calculateSafeRayOffset(const std::array<double, 3>& face_center, 
                              const std::array<double, 3>& face_normal) const;
     
@@ -1289,11 +1238,6 @@ private:
     inline std::array<double, 3> normalize(const std::array<double, 3>& v) const;
     inline double vectorLength(const std::array<double, 3>& v) const;
     inline std::array<double, 3> crossProduct(const std::array<double, 3>& v1, const std::array<double, 3>& v2) const;
-    
-    // Vector utilities
-    static std::array<double, 3> vectorSubtract(
-        const std::array<double, 3>& v1,
-        const std::array<double, 3>& v2);
     
     // Ray-sphere intersection test
     static bool raySphereIntersect(
@@ -1461,30 +1405,7 @@ private:
     struct Ray {
         std::array<double, 3> origin;
         std::array<double, 3> direction;
-        
-        RTCRayHit toRTCRayHit() const {
-            RTCRayHit rayhit;
-            rayhit.ray.org_x = origin[0];
-            rayhit.ray.org_y = origin[1];
-            rayhit.ray.org_z = origin[2];
-            rayhit.ray.dir_x = direction[0];
-            rayhit.ray.dir_y = direction[1];
-            rayhit.ray.dir_z = direction[2];
-            rayhit.ray.tnear = 1.0f;
-            rayhit.ray.tfar = 1.0e30f; // unbounded
-            rayhit.ray.mask = 0xFFFFFFFF; // all geometry
-            rayhit.ray.flags = 0;
-            rayhit.ray.time = 0.0f;
-            
-            rayhit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
-            rayhit.hit.primID = RTC_INVALID_GEOMETRY_ID;
-            rayhit.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
-            
-            return rayhit;
-        }
     };
-
-    bool traceRaySingle(const Ray& ray);
 
     // Unit normal of a triangle from its winding, (v2 - v1) x (v3 - v1)
     std::array<double, 3> calculateFaceNormal(

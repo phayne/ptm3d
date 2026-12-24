@@ -75,6 +75,11 @@
   partners, and a run that sets `PTM_HMATRIX_VF_REPLACE` without loading a view-factor file
   stops instead of building a sparse matrix that Gauss-Seidel would solve in place of the
   replacement. New test: `test_vf_method_default`.
+- **Removed: unused ray-tracing code of the illumination module:** the SIMD ray-batch path of
+  `IlluminationModel` (8- and 16-wide packet tracing, the batch queue that fed it, the AVX-512
+  check and its diagnostic print, and a single-ray wrapper), which nothing called, and unused
+  accessors and helpers of `IlluminationModel`, its `Ray` structure and `occultation.h`. Results
+  are unchanged.
 - **New: eclipses by the primary resolved between output times (`illumination.resolve_occultations`,
   default off; CPU SIMD-batch solver).** An ephemeris-only pass flags the intervals, in the
   spin-up and the output window, in which the primary covers part of the Sun for any face. Inside
