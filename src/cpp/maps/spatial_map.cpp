@@ -477,30 +477,6 @@ void SpatialMap::fill(double value) {
     std::fill(data_.begin(), data_.end(), value);
 }
 
-void SpatialMap::applyOffset(double offset) {
-    for (double& value : data_) {
-        if (value != missing_value_) {
-            value += offset;
-        }
-    }
-}
-
-void SpatialMap::applyScale(double scale) {
-    for (double& value : data_) {
-        if (value != missing_value_) {
-            value *= scale;
-        }
-    }
-}
-
-void SpatialMap::applyScaleAndOffset(double scale, double offset) {
-    for (double& value : data_) {
-        if (value != missing_value_) {
-            value = value * scale + offset;
-        }
-    }
-}
-
 void SpatialMap::setCoordinates(double lon_min, double lon_max, 
                                double lat_min, double lat_max) {
     lon_min_ = lon_min;
@@ -511,94 +487,6 @@ void SpatialMap::setCoordinates(double lon_min, double lon_max,
     std::cout << "Map coordinates set to:" << std::endl;
     std::cout << " - Longitude: " << lon_min_ << "° to " << lon_max_ << "°" << std::endl;
     std::cout << " - Latitude: " << lat_min_ << "° to " << lat_max_ << "°" << std::endl;
-}
-
-bool isPointInSphericalTriangle(
-    double lat, double lon,
-    double lat1, double lon1, 
-    double lat2, double lon2, 
-    double lat3, double lon3) {
-    
-    lat *= M_PI / 180.0;
-    lon *= M_PI / 180.0;
-    lat1 *= M_PI / 180.0;
-    lon1 *= M_PI / 180.0;
-    lat2 *= M_PI / 180.0;
-    lon2 *= M_PI / 180.0;
-    lat3 *= M_PI / 180.0;
-    lon3 *= M_PI / 180.0;
-    
-    // Unit vectors
-    std::array<double, 3> p = {
-        std::cos(lat) * std::cos(lon),
-        std::cos(lat) * std::sin(lon),
-        std::sin(lat)
-    };
-    
-    std::array<double, 3> a = {
-        std::cos(lat1) * std::cos(lon1),
-        std::cos(lat1) * std::sin(lon1),
-        std::sin(lat1)
-    };
-    
-    std::array<double, 3> b = {
-        std::cos(lat2) * std::cos(lon2),
-        std::cos(lat2) * std::sin(lon2),
-        std::sin(lat2)
-    };
-    
-    std::array<double, 3> c = {
-        std::cos(lat3) * std::cos(lon3),
-        std::cos(lat3) * std::sin(lon3),
-        std::sin(lat3)
-    };
-    
-    auto cross = [](const std::array<double, 3>& u, const std::array<double, 3>& v) {
-        return std::array<double, 3>{
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0]
-        };
-    };
-    
-    auto magnitude = [](const std::array<double, 3>& v) {
-        return std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
-    };
-    
-    auto area = [&cross, &magnitude](const std::array<double, 3>& u, 
-                                     const std::array<double, 3>& v,
-                                     const std::array<double, 3>& w) {
-        // Sum of the side arc lengths minus pi. Girard's formula for the area uses the
-        // interior angles instead, so this is not the area (see the header).
-        auto u_norm = magnitude(u);
-        auto v_norm = magnitude(v);
-        auto w_norm = magnitude(w);
-        
-        std::array<double, 3> u_hat = {u[0]/u_norm, u[1]/u_norm, u[2]/u_norm};
-        std::array<double, 3> v_hat = {v[0]/v_norm, v[1]/v_norm, v[2]/v_norm};
-        std::array<double, 3> w_hat = {w[0]/w_norm, w[1]/w_norm, w[2]/w_norm};
-        
-        // Arc lengths of the sides, not interior angles
-        double cos_a = u_hat[0]*v_hat[0] + u_hat[1]*v_hat[1] + u_hat[2]*v_hat[2];
-        double cos_b = v_hat[0]*w_hat[0] + v_hat[1]*w_hat[1] + v_hat[2]*w_hat[2];
-        double cos_c = w_hat[0]*u_hat[0] + w_hat[1]*u_hat[1] + w_hat[2]*u_hat[2];
-        
-        double a = std::acos(std::clamp(cos_a, -1.0, 1.0));
-        double b = std::acos(std::clamp(cos_b, -1.0, 1.0));
-        double c = std::acos(std::clamp(cos_c, -1.0, 1.0));
-        
-        return a + b + c - M_PI;
-    };
-    
-    double areaABC = area(a, b, c);
-    double areaPBC = area(p, b, c);
-    double areaPCA = area(p, c, a);
-    double areaPAB = area(p, a, b);
-    
-    const double epsilon = 1e-10;
-    double areaDiff = std::abs(areaABC - (areaPBC + areaPCA + areaPAB));
-    
-    return areaDiff < epsilon;
 }
 
 bool SpatialMap::initializeFromData(
@@ -640,97 +528,8 @@ bool SpatialMap::initializeFromData(
     return true;
 }
 
-double SpatialMap::getAverageValueInTriangle(
-    double lat1, double lon1,
-    double lat2, double lon2,
-    double lat3, double lon3) const {
-
-    // Longitudes within 180 deg of lon1, so the triangle does not span the seam
-    auto unwrap = [](double base, double& l) {
-        double d = l - base;
-        while (d > 180.0) d -= 360.0;
-        while (d < -180.0) d += 360.0;
-        l = base + d;
-    };
-    double L1 = lon1, L2 = lon2, L3 = lon3;
-    unwrap(L1, L2);
-    unwrap(L1, L3);
-
-    // Seven samples at fixed barycentric weights, interpolated linearly in latitude and
-    // unwrapped longitude, which approximates the spherical triangle when it is small
-    struct Bary { double a,b,c; }; // weights sum to 1
-    static const Bary samples[] = {
-        {1.0/3.0, 1.0/3.0, 1.0/3.0},  // centroid
-        {0.5, 0.5, 0.0}, {0.5, 0.0, 0.5}, {0.0, 0.5, 0.5}, // edge midpoints
-        {0.6, 0.2, 0.2}, {0.2, 0.6, 0.2}, {0.2, 0.2, 0.6}  // interior points
-    };
-
-    auto interp = [&](const Bary& w, double& lat, double& lon) {
-        lon = w.a*L1 + w.b*L2 + w.c*L3;
-        lat = w.a*lat1 + w.b*lat2 + w.c*lat3;
-        double lon_norm = lon, lat_norm = lat;
-        normalizeCoordinates(lon_norm, lat_norm);
-        lon = lon_norm; lat = lat_norm;
-    };
-
-    double sum = 0.0;
-    int n = 0;
-    for (const auto& w : samples) {
-        double slat, slon;
-        interp(w, slat, slon);
-        double v = getValue(slon, slat);
-        if (v != missing_value_ && std::isfinite(v)) {
-            sum += v;
-            ++n;
-        }
-    }
-
-    if (n == 0) {
-        // All samples missing: the value at the centroid
-        double centroid_lat = (lat1 + lat2 + lat3) / 3.0;
-        double centroid_lon = (L1 + L2 + L3) / 3.0;
-
-        double lon_c = centroid_lon, lat_c = centroid_lat;
-        normalizeCoordinates(lon_c, lat_c);
-        return getValue(lon_c, lat_c);
-    }
-
-    return sum / static_cast<double>(n);
-}
-
-bool SpatialMap::isPointInTriangle3D(
-    const std::array<double, 3>& p,
-    const std::array<double, 3>& a,
-    const std::array<double, 3>& b, 
-    const std::array<double, 3>& c) const {
-    
-    // Barycentric coordinates (u, v) of p in the plane of the triangle
-    std::array<double, 3> v0 = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-    std::array<double, 3> v1 = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
-    std::array<double, 3> v2 = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
-    
-    double dot00 = v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2];
-    double dot01 = v0[0]*v1[0] + v0[1]*v1[1] + v0[2]*v1[2];
-    double dot02 = v0[0]*v2[0] + v0[1]*v2[1] + v0[2]*v2[2];
-    double dot11 = v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2];
-    double dot12 = v1[0]*v2[0] + v1[1]*v2[1] + v1[2]*v2[2];
-    
-    double invDenom = 1.0 / (dot00 * dot11 - dot01 * dot01);
-    double u = (dot11 * dot02 - dot01 * dot12) * invDenom;
-    double v = (dot00 * dot12 - dot01 * dot02) * invDenom;
-    
-    return (u >= 0) && (v >= 0) && (u + v <= 1);
-}
-
 bool SpatialMap::isValidIndex(int index) const {
     return index >= 0 && index < static_cast<int>(data_.size());
-}
-
-bool SpatialMap::isValidCoordinate(double lon, double lat) const {
-    normalizeCoordinates(lon, lat);
-    
-    return lon >= lon_min_ && lon <= lon_max_ && 
-           lat >= lat_min_ && lat <= lat_max_;
 }
 
 void SpatialMap::normalizeCoordinates(double& lon, double& lat) const {
@@ -818,30 +617,6 @@ double SpatialMap::bilinearInterpolate(double x, double y) const {
     add_if(v01, (1.0 - xd) * yd);
     add_if(v11, xd * yd);
     return (nvalid > 0) ? acc : missing_value_;
-}
-
-size_t SpatialMap::hashTriangle(double lat1, double lon1, 
-                                 double lat2, double lon2, 
-                                 double lat3, double lon3) const {
-    const double precision = 0.1; // quantization step [deg]
-    size_t hash = 0;
-    
-    auto quantize = [precision](double val) -> int {
-        return static_cast<int>(std::round(val / precision));
-    };
-    
-    std::vector<int> coords = {
-        quantize(lat1), quantize(lon1), 
-        quantize(lat2), quantize(lon2), 
-        quantize(lat3), quantize(lon3)
-    };
-    
-    // Combined as in boost::hash_combine
-    for (int val : coords) {
-        hash ^= std::hash<int>{}(val) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    }
-    
-    return hash;
 }
 
 } // namespace ptm

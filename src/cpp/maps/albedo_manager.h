@@ -71,28 +71,8 @@ public:
      */
     std::vector<double> getAlbedosForMesh(const std::shared_ptr<Mesh>& mesh) const;
 
-    /**
-     * @brief Albedo at one location.
-     * @param lat_deg  Latitude [deg]
-     * @param lon_deg  East longitude [deg], any range
-     * @return Map value, or the body default.
-     */
-    double getAlbedoAtLocation(double lat_deg, double lon_deg) const;
-
-    /// Bond albedo used where no map value is available.
-    double getDefaultAlbedo() const { return default_albedo_; }
-
     /// True if a map was loaded.
     bool hasMap() const { return has_map_; }
-
-    /// Body name as passed to initialize().
-    const std::string& getBodyName() const { return body_name_; }
-
-    // Range of the map values and the map size in pixels (longitude x latitude)
-    double getMapMin() const { return map_min_; }
-    double getMapMax() const { return map_max_; }
-    int getMapWidth() const { return map_width_; }
-    int getMapHeight() const { return map_height_; }
 
     /**
      * @brief Default Bond albedo of a body.

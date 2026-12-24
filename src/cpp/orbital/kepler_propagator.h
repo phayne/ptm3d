@@ -33,18 +33,6 @@ public:
     /// Position relative to the central body, J2000 ecliptic [km], t_seconds [s] from the epoch
     std::array<double, 3> getPosition(double t_seconds) const;
 
-    /// Distance from the central body [AU] (heliocentric when the Sun is central)
-    double getHeliocentricDistanceAU(double t_seconds) const;
-
-    /// True anomaly f [rad], in [0, 2 pi]
-    double getTrueAnomaly(double t_seconds) const;
-
-    /// Distance from the central body r = a (1 - e cos E) [km]
-    double getOrbitalRadius(double t_seconds) const;
-
-    /// Orbital period [s]
-    double getOrbitalPeriod() const { return elements_.orbitalPeriod(); }
-
     /// Orbital elements
     const OrbitalElements& elements() const { return elements_; }
 
