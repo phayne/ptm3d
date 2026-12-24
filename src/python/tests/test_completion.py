@@ -304,7 +304,7 @@ def test_failed_gpu_solve_signature_is_found_and_warned_once(tmp):
         run.legacy_checks(), run.frame("temperature", 1)))
     assert len(caught) == 1, [str(w.message) for w in caught]
     message = str(caught[0].message)
-    assert "heuristics" in message and "without a completion record" in message
+    assert "heuristics" in message and "not recorded as complete" in message
     found = run.legacy_checks()
     assert found.ran
     assert rules(found).count("nonpositive_or_nonfinite") == 3        # three statistics

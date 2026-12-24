@@ -344,11 +344,11 @@ def read_completion(root: Path, folders: Sequence[Path], chunked: bool) -> Compl
     return Completion(state, markers, partial, text)
 
 
-# --- checks for runs without a marker -------------------------------------------
+# --- checks for runs not recorded as complete ------------------------------------
 
 @dataclass(frozen=True)
 class LegacyFinding:
-    """One sign that a run without a marker holds values the engine did not compute.
+    """One sign that a run not recorded as complete holds values no solve computed.
 
     Attributes
     ----------
@@ -452,9 +452,11 @@ def _groups(run) -> List[_Group]:
 def legacy_checks(run) -> LegacyChecks:
     """Look for values an older engine wrote where it computed no temperature.
 
-    These are heuristics for runs without the completion marker. Engines that
-    write the marker stop instead of writing such values, so for them the
-    marker and the exit code are the signal, and these checks are not run.
+    These are heuristics for runs not recorded as complete: runs without the
+    completion marker, and runs whose marker or files say they did not
+    finish. Engines that write the marker stop instead of writing such
+    values, so for a run recorded as complete the marker and the exit code
+    are the signal, and these checks are not run.
 
     The rules below are applied to the temperature statistics (the
     ``_min``, ``_max`` and ``_avg`` files of the surface and subsurface
@@ -683,7 +685,7 @@ def legacy_checks(run) -> LegacyChecks:
                       else "; the run has no merged statistics"))
     else:
         summary = f"read {'; '.join(read) or 'nothing'}"
-    head = f"Checks for a run without a completion record (heuristics; {summary})"
+    head = f"Checks for a run not recorded as complete (heuristics; {summary})"
     if not_read:
         head += f"; could not read {'; '.join(not_read)}"
     if findings:

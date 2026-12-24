@@ -641,7 +641,7 @@ class Run:
     def legacy_checks(self) -> _completion.LegacyChecks:
         """Look for values an older engine wrote where it computed no temperature.
 
-        For a run without its completion record only: the checks are
+        For a run not recorded as complete only: the checks are
         heuristics, described in :func:`ptm.completion.legacy_checks` with
         their cost. They run once, on the first call or on the first read
         of a temperature (a field or statistic in kelvin) through
@@ -891,8 +891,8 @@ class Run:
         Warns
         -----
         ptm.completion.CompletionWarning
-            On the first temperature read of a run without its completion
-            record, if :meth:`legacy_checks` finds values of a failed solve.
+            On the first temperature read of a run not recorded as
+            complete, if :meth:`legacy_checks` finds values of a failed solve.
         """
         if dtype not in ("f32", "u16"):
             raise ValueError(f"dtype must be 'f32' or 'u16', got {dtype!r}")
