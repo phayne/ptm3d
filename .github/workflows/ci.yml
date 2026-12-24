@@ -275,6 +275,12 @@ jobs:
       - name: Engine jobs (ptm.jobs, fake engine)
         run: python3 src/python/tests/test_jobs.py
 
+      # Jobs on another machine through a fake ssh (a local script that runs the
+      # remote command), no network: refusals on environment, engine, configuration
+      # and input differences, accept with a reason, push with checksums, status.
+      - name: Remote hosts (ptm.remote, fake ssh)
+        run: python3 src/python/tests/test_remote.py
+
       # Campaigns of fake-engine jobs: refused keys and GPU cells, DONE and FAILED
       # cells, resume and explicit retry, the measured ETA, the job limit, and
       # percentile gates (a maximum is refused).
