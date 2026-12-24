@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **GPU thermal: a solve that does not complete stops the run (exit code 1):** when a persistent
+  GPU thermal solve returned early (no kernel, a buffer or kernel-argument failure, a failed
+  OpenCL call that was only logged), the run used to carry on with the batch's temperatures at
+  0 K whenever ice stability was off. It printed the error in the middle of the log, wrote
+  statistics/temperature_* of 0 K and temperature frames of 50 K, and exited 0. The two solves
+  now return whether they completed (`[[nodiscard]] bool`), a failed OpenCL call inside them
+  fails the solve, and the driver stops at the first failed solve with one message naming the
+  batch: the whole-mesh solve and the coupling re-thermal (which no longer falls back to the
+  CPU for this failure) end with exit code 1 before any product is written, and
+  `--calibrate-gpu` returns 5. Runs whose solves complete are unchanged. New test
+  `test_gpu_solve_status` (GPU build, needs no device), run in CI.
+
 - **CPU scalar thermal: a failed column stops the run instead of reporting 200 K (exit code 1):**
   on the scalar paths (`--no-simd-batch`, the streamed path, the scalar re-thermal), a facet
   whose column model failed, or returned the wrong number of temperatures, used to be given a
