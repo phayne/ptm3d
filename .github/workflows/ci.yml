@@ -851,6 +851,11 @@ jobs:
           grep -q '^\[test_ice_depth_coupled_radiation\] PASS' ice_coupled.log \
             || { echo '::error::test_ice_depth_coupled_radiation printed no PASS verdict'; exit 1; }
 
+      # A run whose output files cannot be written (read-only statistics/ or temperature/)
+      # exits 1, leaves no run_complete.txt and no partial file. A normal run writes the marker.
+      - name: Output write failures stop the run (CPU)
+        run: python3 scripts/test_output_write_failure.py --binary build/bin/ptm_thermal_sim
+
       # The ice criterion itself, in closed form: the threshold's equivalent
       # temperatures (114.4 K, 101.3 K), the surface rule mu<E(0)> <= J0, and
       # Schorghofer & Taylor (2007) Eq. 11 at depth. Synthetic accumulators, < 1 s.

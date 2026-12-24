@@ -16643,6 +16643,57 @@ std::string generateSimulationFilename(
     return output_dir + "/ptm_" + body_name + "_" + clean_time + "_" + suffix + ".vtk";
 }
 
+/// Temporary name a whole-file writer writes under before it renames the file into place
+static std::string partialPath(const std::string& path) { return path + ".partial"; }
+
+/**
+ * @brief Report an output file that could not be opened for writing.
+ *
+ * @param path  Final path of the file
+ * @param who   Writer name, for the message
+ * @return false, for the caller to return
+ */
+static bool outputOpenFailed(const std::string& path, const char* who) {
+    const int e = errno;
+    std::cerr << who << " ERROR: cannot open " << path << " for writing: "
+              << (e ? std::strerror(e) : "unknown error") << std::endl;
+    return false;
+}
+
+/**
+ * @brief Close an output file written at partialPath(path) and move it to path.
+ *
+ * A failed write, a failed close (a full disk is often reported only when the
+ * buffer is flushed) or a failed rename removes the partial file, so no
+ * truncated file is left under the final name.
+ *
+ * @param out   Stream opened on partialPath(path)
+ * @param path  Final path of the file
+ * @param who   Writer name, for the message
+ * @return false, with a message naming the path and the system error, on any failure.
+ */
+static bool commitOutputFile(std::ofstream& out, const std::string& path, const char* who) {
+    const bool wrote = static_cast<bool>(out);
+    errno = 0;
+    out.close();
+    const int e = errno;
+    std::error_code ec;
+    if (!wrote || !out) {
+        std::cerr << who << " ERROR: could not write " << path << ": "
+                  << (e ? std::strerror(e) : "write failed") << std::endl;
+        std::filesystem::remove(partialPath(path), ec);
+        return false;
+    }
+    std::filesystem::rename(partialPath(path), path, ec);
+    if (ec) {
+        std::cerr << who << " ERROR: could not move " << partialPath(path) << " to "
+                  << path << ": " << ec.message() << std::endl;
+        std::filesystem::remove(partialPath(path), ec);
+        return false;
+    }
+    return true;
+}
+
 /**
  * @brief Write time_steps.txt, the list of output epochs.
  *
@@ -16660,16 +16711,13 @@ bool writeTimeStepsFile(
     const std::vector<double>& times,
     const std::vector<std::string>& time_strings) {
     
-    std::ofstream file(filename);
-    if (!file.is_open()) {
-        std::cerr << "[writeTimeStepsFile] ERROR: Cannot open " << filename << "\n";
-        return false;
-    }
-    
     if (times.size() != time_strings.size()) {
         std::cerr << "[writeTimeStepsFile] ERROR: times/time_strings size mismatch\n";
         return false;
     }
+
+    std::ofstream file(partialPath(filename));
+    if (!file.is_open()) return outputOpenFailed(filename, "[writeTimeStepsFile]");
 
     file << "# Time steps metadata\n";
     file << "# Column 1: Ephemeris time, seconds past J2000 (TDB)\n";
@@ -16679,7 +16727,7 @@ bool writeTimeStepsFile(
         file << std::fixed << std::setprecision(6) << times[i] << "\t" << time_strings[i] << "\n";
     }
     
-    return file.good();
+    return commitOutputFile(file, filename, "[writeTimeStepsFile]");
 }
 
 /**
@@ -16722,11 +16770,8 @@ bool exportMeshToPLY(
             }
         }
 
-        std::ofstream file(filename, std::ios::binary);
-        if (!file.is_open()) {
-            std::cerr << "[exportMeshToPLY] ERROR: Cannot open " << filename << "\n";
-            return false;
-        }
+        std::ofstream file(partialPath(filename), std::ios::binary);
+        if (!file.is_open()) return outputOpenFailed(filename, "[exportMeshToPLY]");
 
         const size_t V = mesh->vertices.size();
         const size_t F = mesh->faces.size();
@@ -16780,8 +16825,7 @@ bool exportMeshToPLY(
             file.write(reinterpret_cast<const char*>(&lon), sizeof(lon));
         }
 
-        file.close();
-        return true;
+        return commitOutputFile(file, filename, "[exportMeshToPLY]");
     } catch (const std::exception& e) {
         std::cerr << "[exportMeshToPLY] EXCEPTION: " << e.what() << "\n";
         return false;
@@ -17178,7 +17222,7 @@ Statistics computeTemperatureStatistics(
  * @param want_avg    Write the average map
  * @param want_max    Write the maximum map
  * @param want_min    Write the minimum map
- * @return false if a file cannot be opened or an exception is thrown.
+ * @return false if a file cannot be written in full or an exception is thrown.
  */
 bool writeStatisticsBinary(
     const std::string& output_dir,
@@ -17198,18 +17242,14 @@ bool writeStatisticsBinary(
         auto write_one_field = [&](const char* suffix,
                                    const std::vector<double>& values) -> bool {
             std::string file = stats_dir + "/" + data_type + "_" + suffix + ".bin";
-            std::ofstream out(file, std::ios::binary);
-            if (!out.is_open()) {
-                std::cerr << "Failed to open " << file << std::endl;
-                return false;
-            }
+            std::ofstream out(partialPath(file), std::ios::binary);
+            if (!out.is_open()) return outputOpenFailed(file, "[statistics]");
             out.write(reinterpret_cast<const char*>(&count), sizeof(uint32_t));
             for (size_t f = 0; f < num_faces; f++) {
                 float val = static_cast<float>(values[f]);
                 out.write(reinterpret_cast<const char*>(&val), sizeof(float));
             }
-            out.close();
-            return true;
+            return commitOutputFile(out, file, "[statistics]");
         };
 
         if (want_avg && !write_one_field("avg", stats.avg)) return false;
@@ -18342,8 +18382,10 @@ bool exportDataAsBinary(
          << (fail_steps? " (failures)":"") << "\n";
 
     // Metadata
+    bool meta_ok = false;
     {
-        std::ofstream meta(output_dir + "/metadata.txt");
+        const std::string meta_path = output_dir + "/metadata.txt";
+        std::ofstream meta(partialPath(meta_path));
         if (meta.is_open()) {
             meta << "faces=" << F << "\n";
             meta << "time_steps=" << time_steps << "\n";
@@ -18362,8 +18404,9 @@ bool exportDataAsBinary(
             add("primary_ir", primary_ir_values);
             if (!surface_temps.empty()) meta << (first?"":",") << "temperature";
             meta << "\n";
+            meta_ok = commitOutputFile(meta, meta_path, "[exportDataAsBinary]");
         } else {
-            cerr << "[exportDataAsBinary] WARNING metadata write failed\n";
+            outputOpenFailed(meta_path, "[exportDataAsBinary]");
         }
     }
 
@@ -18388,7 +18431,7 @@ bool exportDataAsBinary(
         }
     }
 
-    return fail_steps==0;
+    return fail_steps==0 && meta_ok;
 }
 
 /// Print the program banner to stdout.
@@ -18849,6 +18892,10 @@ int main(int argc, char** argv) {
     // Set when the per-location series (output.series_output, --series-output)
     // was requested and could not be written. main() then exits with code 1.
     bool location_series_unmet = false;
+    // Set when an output file (frames, mesh, time steps, metadata, statistics)
+    // could not be written. main() then exits with code 1 after the rest of
+    // the export, and writes no run_complete.txt.
+    bool output_write_unmet = false;
 
     // Mesh input options
     std::string mesh_file = sim_config.mesh.import_file;
@@ -20581,6 +20628,12 @@ int main(int argc, char** argv) {
     // Create output directory if it doesn't exist
     if (!std::filesystem::exists(output_dir)) {
         std::filesystem::create_directories(output_dir);
+    }
+    // run_complete.txt is written last, and only by a run that exits 0. One left
+    // in this directory by an earlier run is removed now.
+    {
+        std::error_code ec;
+        std::filesystem::remove(output_dir + "/run_complete.txt", ec);
     }
     
     // Start timing
@@ -28451,27 +28504,15 @@ int main(int argc, char** argv) {
                     int report = std::max(1, out_steps / 20);
 
                     // Write one frame file: a uint32 face count, then one float32
-                    // per face. Open and write errors are reported. The explicit
-                    // close() catches a deferred flush failure (a full disk) that
-                    // the destructor would discard.
+                    // per face, in full or not at all (commitOutputFile)
                     auto writeFrameFile = [&](const std::string& path) -> bool {
-                        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-                        if (!out.is_open()) {
-                            std::cerr << "\n[stride-export] ERROR: cannot open "
-                                      << path << " for write\n";
-                            return false;
-                        }
+                        std::ofstream out(partialPath(path), std::ios::binary | std::ios::trunc);
+                        if (!out.is_open()) return outputOpenFailed(path, "\n[stride-export]");
                         const uint32_t count = static_cast<uint32_t>(F);
                         out.write(reinterpret_cast<const char*>(&count), sizeof(uint32_t));
                         out.write(reinterpret_cast<const char*>(buf.data()),
                                   static_cast<std::streamsize>(F) * sizeof(float));
-                        out.close();
-                        if (!out) {
-                            std::cerr << "\n[stride-export] ERROR: write failed for "
-                                      << path << "\n";
-                            return false;
-                        }
-                        return true;
+                        return commitOutputFile(out, path, "\n[stride-export]");
                     };
 
                     clearOtherWidthFrames(output_dir, {"illumination", "direct_solar",
@@ -28990,12 +29031,14 @@ int main(int argc, char** argv) {
             }
 
             if (!stats_ok) {
-                std::cerr << "WARNING: Statistics export failed." << std::endl;
+                std::cerr << "ERROR: Statistics export failed (see above)." << std::endl;
+                output_write_unmet = true;
             } else {
                 std::cout << "[Statistics] Exported to " << (output_dir + "/statistics") << std::endl;
             }
         } catch (const std::exception& e) {
-            std::cerr << "WARNING: Exception during statistics export: " << e.what() << std::endl;
+            std::cerr << "ERROR: Exception during statistics export: " << e.what() << std::endl;
+            output_write_unmet = true;
         }
 
         // Subsurface temperature maps, reduced over the same window. A failed
@@ -29299,7 +29342,8 @@ int main(int argc, char** argv) {
 
     // Output check for every format
     if (!data_write_success) {
-        std::cerr << "Warning: Failed to write output data files" << std::endl;
+        std::cerr << "ERROR: Failed to write output data files (see above)." << std::endl;
+        output_write_unmet = true;
     }
 
     // Output-cadence advisor, post-run part: an estimated upper bound on the
@@ -30493,6 +30537,23 @@ int main(int argc, char** argv) {
         std::cerr << "[location export] exiting with status 1: the requested per-site "
                      "series was not written (see the ERROR above)." << std::endl;
         return 1;
+    }
+    if (output_write_unmet) {
+        std::cerr << "[output] exiting with status 1: at least one output file was not "
+                     "written (see the ERROR above)." << std::endl;
+        return 1;
+    }
+
+    // The completion marker: the last file written, and only by a run that exits 0
+    {
+        const std::string marker = output_dir + "/run_complete.txt";
+        std::ofstream out(partialPath(marker));
+        if (!out.is_open()) {
+            outputOpenFailed(marker, "[output]");
+            return 1;
+        }
+        out << "status=complete\nexit_code=0\nengine=" << PTM_BUILD_GIT_SHA << "\n";
+        if (!commitOutputFile(out, marker, "[output]")) return 1;
     }
     return 0;
     }  // end of main

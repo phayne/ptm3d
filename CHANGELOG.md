@@ -32,6 +32,20 @@
   the first missing value, if not. A window longer than the thermal series is an error. Runs
   with complete temperatures are unchanged.
 
+- **Output files: a failed write stops the run (exit code 1) and the run marks its own
+  completion:** a run whose output files could not be written (a read-only directory, a full
+  disk, a name taken by a directory) used to print errors and the warning "Failed to write
+  output data files" and then exit 0, and a full disk could leave truncated statistics files
+  under their final names. Now the statistics, stride frames, mesh.ply, time_steps.txt and
+  metadata.txt are written to `<name>.partial` and renamed only after the data reached the disk
+  (temperature and flux frames already were). A failed write removes the partial file and names
+  the path and the system error. The run finishes the rest of its export and exits with code 1.
+  A run that exits 0 writes `run_complete.txt` last (status, exit code, engine version), and a
+  marker left in the directory by an earlier run is removed when a run starts, so a reader can
+  tell a finished run from a failed or interrupted one. New test
+  `scripts/test_output_write_failure.py` (read-only directories in CI; a full disk image with
+  `--disk-image` on macOS).
+
 - **Removed: source files and a build option that nothing builds or loads:** the adaptive
   time-stepper factory `thermal_utils.h` (it included two headers that are not in the
   repository), the H-matrix profiler `profile_hmatrix.cpp` (no target), the unused copy of the
