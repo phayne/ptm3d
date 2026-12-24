@@ -464,6 +464,25 @@ def test_series_cache_is_exact_and_written_only_on_request(tmp):
     assert not (root / series_cache.CACHE_DIR_NAME).exists()
 
 
+def test_series_cache_builds_with_more_steps_than_open_files(tmp):
+    """A run of more steps than the open-file limit is cached, and the cache is exact."""
+    import resource
+    root, _, faces, _, expected = make_single(tmp / "run", n_steps=300,
+                                              fields=("temperature",))
+    run = runs.open(root)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # macOS's default limit; the build needs a handful of files, not one per step
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(256, hard), hard))
+    try:
+        state = run.series_cache("temperature", tmp / "cache", build=True)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert state.valid and state.steps == tuple(range(300))
+    for face in (0, len(faces) - 1):
+        want = np.array([expected[("temperature", s)][face] for s in range(300)])
+        assert same_bits(run.series("temperature", face), want)
+
+
 def test_series_cache_is_not_used_once_a_frame_changes(tmp):
     root, _, faces, _, expected = make_single(tmp / "run", n_steps=5)
     run = runs.open(root)
@@ -1132,6 +1151,7 @@ TESTS = [
     test_stat_ice_needs_its_own_record_and_age,
     test_stat_flux_ice_depth_needs_the_recorded_threshold,
     test_series_cache_is_exact_and_written_only_on_request,
+    test_series_cache_builds_with_more_steps_than_open_files,
     test_series_cache_is_not_used_once_a_frame_changes,
     test_series_cache_needs_a_writable_folder,
     test_u16_is_named_lossy_and_within_half_a_step,
