@@ -416,6 +416,10 @@
   GDAL 3.13 also reads the scale and offset of a JPEG 2000 DEM from its PDS label, so
   `test_dem_elevation_rule.py` still checks those heights but reports the label-fallback case as
   skipped instead of failing.
+- **Removed: duplicate helpers of the exosphere test programs:** `make_icosphere` (seven
+  identical copies), `readPLYMesh` (two) and `calculateFaceGeometry` (three) now live once in
+  `src/cpp/exosphere/test_util.h`. The tests compile to the same code and print the same
+  results.
 - **Tutorial 5, radiation exchange on:** `examples/lunar_ice_degerlache_coupled.yaml` sets
   `radiation.max_neighbors: 100000` and saves its view factors under a new name. With the
   default limit of 500 partners per face, two thirds of the faces of this mesh lost their most

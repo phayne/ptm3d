@@ -29,92 +29,9 @@
 #include <numeric>
 #include <Eigen/Sparse>
 #include "exosphere_physics.h"
+#include "test_util.h"
 
 using namespace ptm::exosphere;
-
-/// Read vertices and triangles from a binary little-endian PLY with x, y, z,
-/// nx, ny, nz as doubles and float latitude and longitude after each face's
-/// index list. The header is read for the counts only, so another layout is
-/// misread without an error. Returns false only if the file cannot be opened.
-bool readPLYMesh(const std::string& filename,
-                 std::vector<std::array<double, 3>>& vertices,
-                 std::vector<std::array<int, 3>>& faces) {
-
-    std::ifstream file(filename, std::ios::binary);
-    if (!file.is_open()) {
-        std::cerr << "Cannot open PLY file: " << filename << std::endl;
-        return false;
-    }
-
-    std::string line;
-    int num_vertices = 0;
-    int num_faces = 0;
-    bool in_header = true;
-
-    while (in_header && std::getline(file, line)) {
-        if (line.find("element vertex") != std::string::npos) {
-            sscanf(line.c_str(), "element vertex %d", &num_vertices);
-        } else if (line.find("element face") != std::string::npos) {
-            sscanf(line.c_str(), "element face %d", &num_faces);
-        } else if (line == "end_header") {
-            in_header = false;
-        }
-    }
-
-    vertices.resize(num_vertices);
-    for (int i = 0; i < num_vertices; ++i) {
-        double coords[6];
-        file.read(reinterpret_cast<char*>(coords), 6 * sizeof(double));
-        vertices[i] = {coords[0], coords[1], coords[2]};
-    }
-
-    faces.resize(num_faces);
-    for (int i = 0; i < num_faces; ++i) {
-        unsigned char count;
-        file.read(reinterpret_cast<char*>(&count), 1);
-        int indices[3];
-        file.read(reinterpret_cast<char*>(indices), 3 * sizeof(int));
-        faces[i] = {indices[0], indices[1], indices[2]};
-        float lat, lon;
-        file.read(reinterpret_cast<char*>(&lat), sizeof(float));
-        file.read(reinterpret_cast<char*>(&lon), sizeof(float));
-    }
-
-    return true;
-}
-
-/// Triangle centroids and flat triangle areas, in the mesh's length unit.
-void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
-                           const std::vector<std::array<int, 3>>& faces,
-                           std::vector<std::array<double, 3>>& face_centers,
-                           std::vector<double>& face_areas) {
-
-    size_t num_faces = faces.size();
-    face_centers.resize(num_faces);
-    face_areas.resize(num_faces);
-
-    for (size_t i = 0; i < num_faces; ++i) {
-        const auto& f = faces[i];
-        const auto& v0 = vertices[f[0]];
-        const auto& v1 = vertices[f[1]];
-        const auto& v2 = vertices[f[2]];
-
-        face_centers[i] = {
-            (v0[0] + v1[0] + v2[0]) / 3.0,
-            (v0[1] + v1[1] + v2[1]) / 3.0,
-            (v0[2] + v1[2] + v2[2]) / 3.0
-        };
-
-        double e1[3] = {v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2]};
-        double e2[3] = {v2[0]-v0[0], v2[1]-v0[1], v2[2]-v0[2]};
-        double cross[3] = {
-            e1[1]*e2[2] - e1[2]*e2[1],
-            e1[2]*e2[0] - e1[0]*e2[2],
-            e1[0]*e2[1] - e1[1]*e2[0]
-        };
-        face_areas[i] = 0.5 * std::sqrt(cross[0]*cross[0] + cross[1]*cross[1] + cross[2]*cross[2]);
-    }
-}
 
 /// Mark facets with at least one vertex shared by exactly five facets. On a
 /// subdivided icosphere these are the 12 vertices of the base icosahedron.

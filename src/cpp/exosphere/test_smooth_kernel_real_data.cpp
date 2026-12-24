@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <numeric>
 #include "exosphere_physics.h"
+#include "test_util.h"
 
 using namespace ptm::exosphere;
 
@@ -92,42 +93,6 @@ bool readPLYMesh(const std::string& filename,
     }
 
     return true;
-}
-
-/// Triangle centroids and flat triangle areas, in the mesh's length unit.
-void calculateFaceGeometry(const std::vector<std::array<double, 3>>& vertices,
-                           const std::vector<std::array<int, 3>>& faces,
-                           std::vector<std::array<double, 3>>& face_centers,
-                           std::vector<double>& face_areas) {
-
-    size_t num_faces = faces.size();
-    face_centers.resize(num_faces);
-    face_areas.resize(num_faces);
-
-    for (size_t i = 0; i < num_faces; ++i) {
-        const auto& f = faces[i];
-        const auto& v0 = vertices[f[0]];
-        const auto& v1 = vertices[f[1]];
-        const auto& v2 = vertices[f[2]];
-
-        face_centers[i] = {
-            (v0[0] + v1[0] + v2[0]) / 3.0,
-            (v0[1] + v1[1] + v2[1]) / 3.0,
-            (v0[2] + v1[2] + v2[2]) / 3.0
-        };
-
-        // Area = |e1 x e2| / 2
-        double e1[3] = {v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]};
-        double e2[3] = {v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]};
-
-        double cross[3] = {
-            e1[1]*e2[2] - e1[2]*e2[1],
-            e1[2]*e2[0] - e1[0]*e2[2],
-            e1[0]*e2[1] - e1[1]*e2[0]
-        };
-
-        face_areas[i] = 0.5 * std::sqrt(cross[0]*cross[0] + cross[1]*cross[1] + cross[2]*cross[2]);
-    }
 }
 
 /// Synthetic subsolar temperature field T = T_min + (T_max - T_min) mu^(1/4) [K],

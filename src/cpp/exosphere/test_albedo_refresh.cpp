@@ -31,6 +31,7 @@
 #include "composition_albedo.h"
 #include "ptm_exosphere_integration.h"
 #include "../mesh/mesh_utils.h"
+#include "test_util.h"
 
 #include <algorithm>
 #include <array>
@@ -198,51 +199,6 @@ static void test_tracker() {
 // ---------------------------------------------------------------------------
 // Checks of PTMExosphereIntegration on an ico4 mesh in km (5120 facets).
 // ---------------------------------------------------------------------------
-/**
- * @brief Icosphere with the given number of subdivision levels (20 x 4^levels facets).
- * @param levels Subdivision levels
- * @param radius Sphere radius, in the caller's length unit
- * @return Icosphere mesh with its vertices on the sphere.
- */
-static ptm::Mesh make_icosphere(int levels, double radius) {
-    const double t = (1.0 + std::sqrt(5.0)) / 2.0;
-    std::vector<std::array<double, 3>> v = {
-        {-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0}, {0, -1, t}, {0, 1, t},
-        {0, -1, -t}, {0, 1, -t}, {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
-    std::vector<std::array<int, 3>> f = {
-        {0, 11, 5}, {0, 5, 1}, {0, 1, 7}, {0, 7, 10}, {0, 10, 11}, {1, 5, 9}, {5, 11, 4},
-        {11, 10, 2}, {10, 7, 6}, {7, 1, 8}, {3, 9, 4}, {3, 4, 2}, {3, 2, 6}, {3, 6, 8},
-        {3, 8, 9}, {4, 9, 5}, {2, 4, 11}, {6, 2, 10}, {8, 6, 7}, {9, 8, 1}};
-    auto norm = [](std::array<double, 3> a) {
-        const double r = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-        return std::array<double, 3>{a[0] / r, a[1] / r, a[2] / r};
-    };
-    for (auto& p : v) p = norm(p);
-    for (int l = 0; l < levels; ++l) {
-        std::map<std::pair<int, int>, int> cache;
-        auto mid = [&](int a, int b) {
-            const auto key = std::make_pair(std::min(a, b), std::max(a, b));
-            auto it = cache.find(key);
-            if (it != cache.end()) return it->second;
-            v.push_back(norm({v[a][0] + v[b][0], v[a][1] + v[b][1], v[a][2] + v[b][2]}));
-            return cache[key] = static_cast<int>(v.size()) - 1;
-        };
-        std::vector<std::array<int, 3>> nf;
-        for (const auto& tri : f) {
-            const int ab = mid(tri[0], tri[1]), bc = mid(tri[1], tri[2]), ca = mid(tri[2], tri[0]);
-            nf.push_back({tri[0], ab, ca});
-            nf.push_back({tri[1], bc, ab});
-            nf.push_back({tri[2], ca, bc});
-            nf.push_back({ab, bc, ca});
-        }
-        f = std::move(nf);
-    }
-    ptm::Mesh m;
-    for (auto& p : v) m.vertices.push_back({p[0] * radius, p[1] * radius, p[2] * radius});
-    m.faces = f;
-    return m;
-}
-
 /// Run fn with std::cout captured, and return the captured text.
 template <class F>
 static std::string captureCout(F&& fn) {
