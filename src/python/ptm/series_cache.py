@@ -108,6 +108,18 @@ def _spot_values(frames: Dict[int, Path], steps: Sequence[int], n_faces: int
     return out
 
 
+def _read_values(path: Path, start: int, stop: int) -> np.ndarray:
+    """Values ``start`` to ``stop - 1`` of a frame file, read and the file closed."""
+    want = (stop - start) * _VALUE_BYTES
+    with io.open(path, "rb", buffering=0) as handle:
+        handle.seek(_HEADER_BYTES + _VALUE_BYTES * start)
+        data = handle.read(want)
+    if len(data) != want:
+        raise SeriesCacheError(f"{path}: {len(data)} of {want} bytes read at facet {start}; "
+                               f"the frame file is shorter than its run's facet count")
+    return np.frombuffer(data, dtype="<f4")
+
+
 def build(run_path: Path, field: str, n_faces: int, frames: Dict[int, Path],
           steps: Sequence[int], cache_dir: Path) -> Path:
     """Write the face-major cache of one field.
@@ -158,16 +170,17 @@ def build(run_path: Path, field: str, n_faces: int, frames: Dict[int, Path],
     try:
         table = np.memmap(tmp_name, dtype="<f4", mode="w+", shape=(n_faces, len(steps)))
         block = max(1, _BLOCK_VALUES // max(1, len(steps)))
-        maps = [np.memmap(frames[s], dtype="<f4", mode="r", offset=_HEADER_BYTES,
-                          shape=(n_faces,)) for s in steps]
         for start in range(0, n_faces, block):
             stop = min(n_faces, start + block)
             chunk = np.empty((stop - start, len(steps)), dtype="<f4")
-            for col, values in enumerate(maps):
-                chunk[:, col] = values[start:stop]
+            for col, step in enumerate(steps):
+                # One frame file open at a time: a memory map per frame holds a file
+                # descriptor, and a run of more steps than the open-file limit (256 by
+                # default on macOS) could not be cached
+                chunk[:, col] = _read_values(frames[step], start, stop)
             table[start:stop] = chunk
         table.flush()
-        del table, maps
+        del table
         os.replace(tmp_name, data_path)
     except BaseException:
         if os.path.exists(tmp_name):
