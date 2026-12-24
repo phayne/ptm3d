@@ -78,30 +78,6 @@ double PhotometricModel::reflectedRadiance(double cos_i, double cos_e,
     return reflectedRadiance(cos_i, cos_e, alpha_rad, solar_flux) * scale;
 }
 
-double PhotometricModel::reflectedIF(double cos_i, double cos_e,
-                                      double alpha_rad) const {
-    if (cos_i <= 0.0 || cos_e <= 0.0) return 0.0;
-
-    double r = 0.0;
-    switch (type_) {
-        case ReflectanceType::LAMBERTIAN:
-            r = lambertian(cos_i, cos_e);
-            break;
-        case ReflectanceType::LOMMEL_SEELIGER:
-            r = lommelSeeliger(cos_i, cos_e);
-            break;
-        case ReflectanceType::MINNAERT:
-            r = minnaert(cos_i, cos_e);
-            break;
-        case ReflectanceType::HAPKE:
-            r = hapke(cos_i, cos_e, alpha_rad);
-            break;
-    }
-
-    // I/F = pi f cos(i), which is A cos(i) for the Lambert law
-    return M_PI * r * cos_i;
-}
-
 double PhotometricModel::geometricAlbedoFromW(double w) {
     // p = w/8 + 0.49 r0 + 0.196 r0^2. The r0 terms already contain single
     // scattering, so w/8 adds the surge of B0 = 1 (see the header).

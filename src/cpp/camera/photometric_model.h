@@ -87,9 +87,6 @@ public:
     double reflectedRadiance(double cos_i, double cos_e, double alpha_rad,
                              double solar_flux, double face_albedo) const;
 
-    /// Radiance factor I/F = pi f cos(i), with F the solar irradiance at normal incidence
-    double reflectedIF(double cos_i, double cos_e, double alpha_rad) const;
-
     /**
      * @brief Geometric albedo p of a sphere from the Hapke single-scattering albedo.
      *

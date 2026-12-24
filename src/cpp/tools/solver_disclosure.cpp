@@ -218,11 +218,6 @@ void discloseRethermalPath(RethermalPath path, const std::string& detail) {
               << rethermalPathId(path) << " -- " << detail << std::endl;
 }
 
-ThermalSolverPath   recordedThermalSolverPath()   { return record().path; }
-ThermalSolverReason recordedThermalSolverReason() { return record().reason; }
-std::string         recordedThermalSolverDetail() { return record().detail; }
-RethermalPath       recordedRethermalPath()       { return record().rethermal; }
-
 bool appendThermalSolverProvenance(const std::string& output_dir) {
     const Record& r = record();
 
@@ -274,7 +269,5 @@ bool appendThermalSolverProvenance(const std::string& output_dir) {
     }
     return true;
 }
-
-void resetThermalSolverDisclosureForTest() { record() = Record(); }
 
 }  // namespace ptm
