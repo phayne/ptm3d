@@ -3,10 +3,13 @@
 import { api, takeTokenFromUrl } from './api.js';
 import { webgl2Available } from './renderer.js';
 import { RunViewer } from './viewer.js';
+import { CompareViewer } from './compare.js';
+import { ExportPanel } from './exportpanel.js';
 
 const $ = id => document.getElementById(id);
 let colormaps = null;
 let viewer = null;
+let exportPanel = null;
 let runsCache = null;
 
 function showAlert(error) {
@@ -91,19 +94,26 @@ async function showRuns(rescan = false) {
     runsCache = await api.runs(rescan);
   }
   renderRuns(runsCache);
+  // The page last open in this browser, so a closed browser picks up where it was.
+  const last = localStorage.getItem('ptm-workbench-last') || '';
+  const m = last.match(/^#\/(run|compare)\/([0-9a-f]+)(?:\/([0-9a-f]+))?$/);
+  const byId = new Map(runsCache.runs.map(r => [r.id, r.name]));
+  const box = $('last-open');
+  box.replaceChildren();
+  box.hidden = !(m && byId.has(m[2]) && (!m[3] || byId.has(m[3])));
+  if (!box.hidden) {
+    const link = document.createElement('a');
+    link.href = last;
+    link.id = 'last-open-link';
+    link.textContent = m[1] === 'run' ? byId.get(m[2]) : `${byId.get(m[3])} - ${byId.get(m[2])}`;
+    box.append('Last opened in this browser: ', link, m[1] === 'run' ? ' (the view is restored as it was left).' : '.');
+  }
 }
 
 // --- Run page ---------------------------------------------------------------------------------
 
-async function showRun(id) {
-  $('page-runs').hidden = true;
-  $('page-run').hidden = false;
-  if (!webgl2Available()) throw new Error('This browser offers no WebGL2, which the 3-D view needs.');
-  if (!colormaps) {
-    const response = await fetch('/static/third_party/colormaps.json');
-    colormaps = await response.json();
-  }
-  const els = {
+function runEls() {
+  return {
     view: $('view'), viewMessage: $('view-message'), name: $('run-name'), facts: $('run-facts'),
     field: $('field'), fieldNote: $('field-note'), colormap: $('colormap'), lo: $('lo'), hi: $('hi'),
     auto: $('auto'), limitsMethod: $('limits-method'), colorbar: $('colorbar'), frameNote: $('frame-note'), shading: $('shading'),
@@ -117,13 +127,89 @@ async function showRun(id) {
     scriptShow: $('script-show'), scriptSection: $('script-section'), scriptText: $('script-text'),
     scriptCopy: $('script-copy'), scriptStatus: $('script-status'),
     view3d: $('view-3d'), view2d: $('view-2d'), mapNotes: $('map-notes'), mapAxes: $('map-axes'),
+    compareSection: $('compare-section'), compareHead: $('compare-head'), compareRefusal: $('compare-refusal'),
+    comparePair: $('compare-pair'), pairA: $('pair-a'), pairB: $('pair-b'), pairApply: $('pair-apply'),
+    pairRule: $('pair-rule'), pairTol: $('pair-tol'), pairTolUnit: $('pair-tol-unit'), pairTolRow: $('pair-tol-row'),
+    pairStepsRow: $('pair-steps-row'), compareRule: $('compare-rule'), compareGeometry: $('compare-geometry'),
+    compareGeometryWarning: $('compare-geometry-warning'), compareSun: $('compare-sun'),
+    compareStats: $('compare-stats'),
+    record: $('run-record'), recordDetails: $('record-details'), recordLines: $('record-lines'),
   };
-  const own = new RunViewer(els, colormaps, { onError: showAlert, dark: document.body.classList.contains('dark') });
+}
+
+function exportEls() {
+  return {
+    figureShow: $('figure-show'), animationShow: $('animation-show'), exportSection: $('export-section'),
+    exportTitle: $('export-title'), exportWhat: $('export-what'), exportFolder: $('export-folder'),
+    exportName: $('export-name'), exportFigureOpts: $('export-figure-opts'), exportSource: $('export-source'),
+    exportMovieOpts: $('export-movie-opts'), exportFirst: $('export-first'), exportLast: $('export-last'),
+    exportStride: $('export-stride'), exportFps: $('export-fps'), exportCount: $('export-count'),
+    exportView: $('export-view'), exportScreen: $('export-screen'), exportRefusal: $('export-refusal'),
+    exportGo: $('export-go'), exportClose: $('export-close'), exportStatus: $('export-status'),
+    exportResult: $('export-result'), exportFiles: $('export-files'), exportSidecarName: $('export-sidecar-name'),
+    exportSidecar: $('export-sidecar'), exportScript: $('export-script'), jobsSection: $('jobs-section'), jobs: $('jobs'),
+  };
+}
+
+async function loadColormaps() {
+  if (!colormaps) {
+    const response = await fetch('/static/third_party/colormaps.json');
+    colormaps = await response.json();
+  }
+}
+
+// The run picker of "Compare...": every other run, those with the same facet count first.
+async function fillComparePicker(idA, faces) {
+  if (!runsCache) runsCache = await api.runs();
+  const others = runsCache.runs.filter(r => r.status === 'run' && r.id !== idA);
+  others.sort((x, y) => (y.faces === faces) - (x.faces === faces) || x.name.localeCompare(y.name));
+  $('compare-b').replaceChildren(...others.map(r => {
+    const o = document.createElement('option');
+    o.value = r.id;
+    o.textContent = `${r.name} (${r.faces.toLocaleString('en-US')} facets${r.faces === faces ? '' : ', a different mesh'})`;
+    return o;
+  }));
+  $('compare-go').disabled = others.length === 0;
+}
+
+async function showRun(id) {
+  $('page-runs').hidden = true;
+  $('page-run').hidden = false;
+  $('page-run').classList.remove('compare-mode');
+  $('compare-section').hidden = true;
+  $('compare-pick').hidden = true;
+  if (!webgl2Available()) throw new Error('This browser offers no WebGL2, which the 3-D view needs.');
+  await loadColormaps();
+  const own = new RunViewer(runEls(), colormaps, { onError: showAlert, dark: document.body.classList.contains('dark') });
   viewer = own;
   await own.open(id);
   if (viewer !== own) return;   // the page moved on while the run was loading
   $('crumb').textContent = own.detail.name;
   document.title = `${own.detail.name} - PTM3D workbench`;
+  exportPanel = new ExportPanel(exportEls(), own, colormaps);
+}
+
+async function showCompare(a, b) {
+  $('page-runs').hidden = true;
+  $('page-run').hidden = false;
+  $('page-run').classList.add('compare-mode');
+  $('export-section').hidden = true;
+  $('compare-pick').hidden = true;
+  if (!webgl2Available()) throw new Error('This browser offers no WebGL2, which the 3-D view needs.');
+  await loadColormaps();
+  const own = new CompareViewer(runEls(), colormaps, { onError: showAlert, dark: document.body.classList.contains('dark') }, b);
+  viewer = own;
+  try {
+    await own.open(a);
+  } catch (e) {
+    // A refusal (different meshes) is shown on the page with a way back to run A.
+    $('view-message').hidden = false;
+    $('view-message').textContent = `Not compared. ${e.message || e}`;
+    throw e;
+  }
+  if (viewer !== own) return;
+  $('crumb').textContent = `${own.check.b.name} - ${own.check.a.name}`;
+  document.title = `Compare - PTM3D workbench`;
 }
 
 let routeCount = 0;
@@ -132,9 +218,13 @@ async function route() {
   const mine = ++routeCount;
   showAlert(null);
   if (viewer) { viewer.close(); viewer = null; }
+  if (exportPanel) { exportPanel.close(); exportPanel = null; }
   const match = window.location.hash.match(/^#\/run\/([0-9a-f]+)$/);
+  const cmp = window.location.hash.match(/^#\/compare\/([0-9a-f]+)\/([0-9a-f]+)$/);
+  if (match || cmp) localStorage.setItem('ptm-workbench-last', window.location.hash);
   try {
     if (match) await showRun(match[1]);
+    else if (cmp) await showCompare(cmp[1], cmp[2]);
     else await showRuns();
   } catch (e) {
     if (mine === routeCount) showAlert(e);
@@ -150,6 +240,16 @@ function start() {
   $('dark').checked = document.body.classList.contains('dark');
   $('dark').addEventListener('change', () => setDark($('dark').checked));
   $('rescan').addEventListener('click', () => showRuns(true).catch(showAlert));
+  $('compare-show').addEventListener('click', () => {
+    if (!viewer || !viewer.detail) return;
+    $('compare-pick').hidden = false;
+    fillComparePicker(viewer.id, viewer.detail.faces).catch(showAlert);
+  });
+  $('compare-close').addEventListener('click', () => { $('compare-pick').hidden = true; });
+  $('compare-go').addEventListener('click', () => {
+    const b = $('compare-b').value;
+    if (viewer && b) window.location.hash = `#/compare/${viewer.id}/${b}`;
+  });
   if (!token) {
     showAlert(new Error('No access token. Open the address printed in the terminal when the workbench started; it ends in ?token=...'));
     return;

@@ -39,7 +39,7 @@ export class RunViewer {
     const els = this.els;
     this.id = id;
     this._message('Reading the run ...');
-    const detail = await api.run(id);
+    const detail = await this._loadDetail(id);
     if (this.closed) return;
     if (detail.status !== 'run') throw new Error(`${detail.name} did not open: ${detail.reason}`);
     if (!detail.fields.length) throw new Error(`${detail.name} has no per-step fields to show.`);
@@ -67,11 +67,78 @@ export class RunViewer {
     await this._startRenderer(geometry);
     if (this.closed) return;
     this._bindControls();
-    this._loadMapInfo();
-    this.step = 0;
+    this.mapReady = this._loadMapInfo();
+    this._loadRecord();
+    // The view as it was left in this browser, if the run still has that field and step.
+    const saved = this._savedState();
+    const field = detail.fields.find(f => f.name === saved.field) || preferred;
+    els.field.value = field.name;
+    if (saved.colormapRow >= 0 && saved.colormapRow < this.colormaps.names.length) {
+      this.colormapRow = saved.colormapRow;
+      els.colormap.value = String(this.colormapRow);
+      this.renderer.setColormap(this.colormapRow);
+    }
+    this.step = Number.isInteger(saved.step) && saved.step >= 0 && saved.step < detail.steps ? saved.step : 0;
     this.shownKey = null;
-    await this._setField(preferred.name);
+    this.restoring = true;
+    try {
+      await this._setField(field.name);
+      if (this.closed) return;
+      if (field.name === saved.field && saved.byHand && saved.hi > saved.lo) this._setLimits(saved.lo, saved.hi, 'Set by hand (restored).');
+      if (Number.isInteger(saved.face) && saved.face >= 0 && saved.face < detail.faces) await this._restorePick(saved.face);
+      if (saved.mode && saved.mode !== '3d') await this.mapReady.then(() => this.setView('2d'));
+    } finally {
+      this.restoring = false;
+    }
+    this._saveState();
     requestAnimationFrame(this._loop);
+  }
+
+  // --- view state kept in this browser, per run --------------------------------------------------
+
+  _stateKey() { return `ptm-workbench-view-${this.id}`; }
+
+  _savedState() {
+    try { return JSON.parse(localStorage.getItem(this._stateKey()) || '{}') || {}; } catch (e) { return {}; }
+  }
+
+  _saveState() {
+    if (this.restoring || this.closed || !this.fieldSpec) return;
+    localStorage.setItem(this._stateKey(), JSON.stringify({
+      field: this.fieldSpec.name, step: this.step, colormapRow: this.colormapRow, lo: this.lo, hi: this.hi,
+      byHand: /^Set by hand/.test(this.limitsNote || ''), mode: this.mode, face: this.face,
+    }));
+  }
+
+  // What the folder records about how the run was made: completeness of the frames, engine, route.
+  async _loadRecord() {
+    const els = this.els;
+    if (!els.record) return;
+    els.record.textContent = 'Reading the run record ...';
+    els.recordDetails.hidden = true;
+    let rec;
+    try {
+      rec = await api.record(this.id);
+    } catch (e) {
+      if (!this.closed) els.record.textContent = `Run record not read: ${e.message || e}`;
+      return;
+    }
+    if (this.closed) return;
+    const missing = rec.frames.filter(f => f.found !== f.expected);
+    const frames = missing.length
+      ? `INCOMPLETE: ${missing.map(f => `${f.field} ${f.found}/${f.expected}${f.missing ? ` (missing ${f.missing})` : ''}`).join('; ')}.`
+      : `Frames complete: ${rec.frames.map(f => `${f.field} ${f.found}/${f.expected}`).join(', ')}.`;
+    els.record.textContent = `${frames} Engine ${rec.engine}. View factors: ${rec.view_factors}.`
+      + (rec.markers.length ? ` Markers: ${rec.markers.join(', ')}.` : ' No marker files.')
+      + (rec.unknown ? ` ${rec.unknown} item(s) the run does not record (see the record).` : '');
+    els.record.classList.toggle('warn', missing.length > 0);
+    els.recordLines.textContent = rec.lines.join('\n');
+    els.recordDetails.hidden = false;
+  }
+
+  // The run's description; the Compare page narrows it to the fields both runs hold.
+  _loadDetail(id) {
+    return api.run(id);
   }
 
   async _startRenderer(geometry) {
@@ -140,6 +207,7 @@ export class RunViewer {
       this._colorbar();
       this.dirty = true;
       this._refreshScript();
+      this._saveState();
     });
     // The boxes show the limits to 6 digits; only the box that was edited is read back.
     const applyLimit = which => {
@@ -304,6 +372,7 @@ export class RunViewer {
     this._colorbar();
     this.dirty = true;
     this._refreshScript();
+    this._saveState();
   }
 
   _colorbar() {
@@ -410,6 +479,7 @@ export class RunViewer {
     this.occlusionKey = null;
     this.dirty = true;
     this._refreshScript();
+    this._saveState();
   }
 
   // --- steps -----------------------------------------------------------------------------------
@@ -429,6 +499,7 @@ export class RunViewer {
     this._drawPick();
     this._requestProfile();
     this._refreshScript();
+    this._saveState();
   }
 
   // --- facet pick and its time series ------------------------------------------------------------
@@ -467,6 +538,7 @@ export class RunViewer {
     this.els.pickHint.textContent = 'Click a facet to show its values through the run.';
     this.dirty = true;
     this._refreshScript();
+    this._saveState();
   }
 
   async _loadSeries() {
@@ -495,6 +567,7 @@ export class RunViewer {
     }
     this.series = { ...series, hours, index, lo, hi, nonFinite };
     els.pickHint.textContent = '';
+    this._saveState();
     this._drawPick();
     this._requestProfile();
     this._refreshScript();
@@ -850,7 +923,7 @@ export class RunViewer {
 }
 
 // Seven significant digits, about the precision of a float32 value.
-function formatValue(v) {
+export function formatValue(v) {
   if (!isFinite(v)) return String(v);
   return Math.abs(v) >= 1e6 || (v !== 0 && Math.abs(v) < 1e-3) ? v.toExponential(6) : String(+v.toPrecision(7));
 }
