@@ -252,7 +252,7 @@ def generate_architecture_diagram():
                      'tools\nConfig Parser\nYAML Support',
                      '#FFF9C4', fontsize=8)
     draw_rounded_box(ax, 9.4, research_y, 2.2, 0.9,
-                     'fileio\nMemory-mapped\nI/O Utilities',
+                     'fileio\nFrame file\nnames',
                      '#FFF9C4', fontsize=8)
     draw_rounded_box(ax, 11.8, research_y, 1.9, 0.9,
                      'constants\nPhysics\nNumerics',

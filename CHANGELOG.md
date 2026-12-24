@@ -251,6 +251,11 @@
   its `provenance.txt` records. `scripts/earth_phase_figure.py` draws the comparison with the
   measurements (`docs/figures/earth_phase_function.png`).
 
+- **Removed: the unused memory-mapped illumination cache:** `src/cpp/fileio/memory_mapped_io.cpp`
+  and `memory_mapped_io.h` (memory-mapped files and a chunked illumination cache file that no
+  program called). The `fileio` library is now header only (`frame_naming.h`). Results are
+  unchanged.
+
 - **`test_bowl_crater`: the GPU-against-CPU radiosity checks are opt-in.** On a GPU build they
   dispatch OpenCL work, and they ran whenever a device existed, including in checks meant to use
   the CPU only. They now run only with `PTM_TEST_GPU=1`; then a host with no usable OpenCL device
