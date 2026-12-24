@@ -110,22 +110,6 @@ double KeplerianPropagator::meanAnomalyAtTime(double t_seconds) const {
     return M0 + mean_motion_ * t_seconds;
 }
 
-double KeplerianPropagator::getTrueAnomaly(double t_seconds) const {
-    double M = meanAnomalyAtTime(t_seconds);
-    double E = solveKeplerEquation(M, elements_.eccentricity);
-    return eccentricToTrueAnomaly(E, elements_.eccentricity);
-}
-
-double KeplerianPropagator::getOrbitalRadius(double t_seconds) const {
-    double M = meanAnomalyAtTime(t_seconds);
-    double E = solveKeplerEquation(M, elements_.eccentricity);
-    return radiusFromEccentricAnomaly(E);
-}
-
-double KeplerianPropagator::getHeliocentricDistanceAU(double t_seconds) const {
-    return getOrbitalRadius(t_seconds) / OrbitalElements::AU_TO_KM;
-}
-
 std::array<double, 3> KeplerianPropagator::getPosition(double t_seconds) const {
     double M = meanAnomalyAtTime(t_seconds);
 

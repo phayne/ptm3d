@@ -192,6 +192,14 @@
   passed (4 skipped)`), and the first line of the output says whether the GPU arm is on,
   skipped or not built. An unparseable value is a usage error (exit 2). CI checks all three.
 
+- **Removed: unused functions in the map, mesh and orbit code:** in the maps module, the
+  single-location albedo lookup and five accessors of `AlbedoManager`, the CFITSIO error-text
+  helper of `FITSReader`, and ten functions in `spatial_map.cpp` (two data accessors, offset
+  and scale, triangle averaging, two point-in-triangle tests, a triangle hash and a coordinate
+  check); `MeshUtils::getBodyRadius`; and in the orbit code the spin-pole and mean-radius
+  accessors and four `KeplerianPropagator` methods (true anomaly, orbital radius, heliocentric
+  distance, period). Results are unchanged.
+
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
   after an age (default one billion years). Each layer of the column starts with ice; ice is lost
