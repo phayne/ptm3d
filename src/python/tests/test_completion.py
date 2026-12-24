@@ -116,6 +116,39 @@ def legacy_run(tmp, n_steps=6, fill=None, stats=None, name="run"):
     return root
 
 
+def chunked_legacy_run(tmp, chunk_steps=(3,) * 10, edit=None, name="chunked",
+                       run_stats=False):
+    """A chunked run without markers, with temperature frames and statistics
+    per chunk. ``edit(k, step, values)`` edits chunk k's frame at local step;
+    ``edit(k, moment, values)`` with moment 'min'/'max'/'avg' edits its
+    statistics."""
+    root, *_ = make_chunked(tmp / name, chunk_steps=chunk_steps, fields=("direct_solar",))
+    table_all = []
+    for k, n in enumerate(chunk_steps):
+        folder = root / f"chunk_{k:03d}"
+        table = []
+        for step in range(n):
+            values = physical_temperature(step + 7 * k)
+            if edit is not None:
+                edit(k, step, values)
+            write_frame(folder / "temperature" / f"temperature_{step:06d}.bin", values)
+            table.append(values)
+        table = np.vstack(table)
+        table_all.append(table)
+        stats = {"min": table.min(axis=0), "max": table.max(axis=0),
+                 "avg": table.mean(axis=0, dtype=np.float64).astype(np.float32)}
+        for moment, values in stats.items():
+            if edit is not None:
+                edit(k, moment, values)
+            write_frame(folder / "statistics" / f"temperature_{moment}.bin", values)
+    if run_stats:
+        table = np.vstack(table_all)
+        for moment, values in (("min", table.min(axis=0)), ("max", table.max(axis=0)),
+                               ("avg", table.mean(axis=0).astype(np.float32))):
+            write_frame(root / "statistics" / f"temperature_{moment}.bin", values)
+    return root
+
+
 def rules(found):
     """Rules of a LegacyChecks, as a sorted list."""
     return sorted(f.rule for f in found.findings)
@@ -218,7 +251,7 @@ def test_partial_files_mark_an_interrupted_write(tmp):
         assert run.completion.state == "interrupted write" and not run.completion.complete
         assert run.completion.partial_files == (where,)
         assert len(caught) == 1 and where in str(caught[0].message)
-        assert "a write stopped part way" in str(caught[0].message)
+        assert "still writing, or a write stopped part way" in str(caught[0].message)
     # Other names with .partial inside are not partial files of the engine
     root = legacy_run(tmp, name="export")
     write_marker(root)
@@ -239,7 +272,7 @@ def test_chunked_run_needs_a_complete_marker_in_every_chunk(tmp):
     run, caught = open_quiet(root)
     assert run.completion.state == "partly recorded" and not run.completion.complete
     assert "chunk_001 has no completion record" in run.completion.text
-    assert "2 of 3 chunks" in run.completion.text and len(caught) == 1
+    assert "completion recorded in 2 of 3 chunks" in run.completion.text and len(caught) == 1
 
     write_marker(root / "chunk_001", exit_code="1")
     expect_raises(runs.RunIncompleteError, "chunk_001/run_complete.txt records status=complete, "
@@ -312,6 +345,12 @@ def test_cpu_200k_column_is_found_only_when_constant_everywhere(tmp):
     root = legacy_run(tmp, fill=stats_off, stats={"avg": avg}, name="avg_off")
     assert rules(open_quiet(root)[0].legacy_checks()) == []
 
+    # 200 K in every frame, the minimum and the mean, but not the maximum: not the fill
+    high = physical_temperature(0)
+    high[7] = 200.5
+    root = legacy_run(tmp, fill=stats_off, stats={"max": high}, name="max_off")
+    assert rules(open_quiet(root)[0].legacy_checks()) == []
+
     # 200 K in the statistics but not in one frame: not the fill
     def one_frame_off(step, values):
         values[7] = 200.0 if step != 2 else 201.0
@@ -335,7 +374,7 @@ def test_200k_without_statistics_uses_the_frames_and_says_so(tmp):
 def test_50k_face_in_every_sampled_frame_and_not_in_one(tmp):
     def fill(step, values):
         values[[10, 11, 12]] = 50.0
-        if step == 4:
+        if step == 5:
             values[12] = 51.0
     root = legacy_run(tmp, fill=fill)
     found = open_quiet(root)[0].legacy_checks()
@@ -354,7 +393,8 @@ def test_physical_floor_and_varying_fields_are_not_flagged(tmp):
     assert legacy_warnings(lambda: run.frame("temperature", 0)) == []
     found = run.legacy_checks()
     assert found.ran and found.findings == ()
-    assert "none of the signs of a failed solve" in found.text
+    assert "none of the values older engines wrote" in found.text
+    assert "does not show that the solve completed" in found.text
 
 
 def test_frames_are_sampled_first_and_last_included(tmp):
@@ -379,6 +419,115 @@ def test_nonfinite_subsurface_frame_is_found(tmp):
     assert rules(found) == ["nonpositive_or_nonfinite"], found.text
     assert found.findings[0].where == "temperature_z0p500m"
     assert "1 of 6 sampled frames" in found.findings[0].text
+
+
+def test_uniform_subsurface_field_is_not_called_constant(tmp):
+    # A layer far below the skin depth can keep its uniform initial value
+    root = legacy_run(tmp)
+    deep = np.full(N_FACES, 250.0, dtype=np.float32)
+    for step in range(6):
+        write_frame(root / "temperature_z5p000m" / f"temperature_z5p000m_{step:06d}.bin", deep)
+    for moment in ("min", "max", "avg"):
+        write_frame(root / "statistics" / f"temperature_z5p000m_{moment}.bin", deep)
+    found = open_quiet(root)[0].legacy_checks()
+    assert found.findings == (), found.text
+    assert "statistics/temperature_z5p000m_avg.bin" in found.read
+
+
+def test_each_reader_runs_the_checks_on_its_own(tmp):
+    zero = np.zeros(N_FACES, dtype=np.float32)
+    calls = {"frame": lambda r: r.frame("temperature", 2),
+             "series": lambda r: r.series("temperature", [1, 2]),
+             "stat": lambda r: r.stat("temperature", "min")}
+    for name, call in calls.items():
+        root = legacy_run(tmp, stats={"min": zero}, name=name)
+        run, _ = open_quiet(root)
+        caught = legacy_warnings(lambda: (call(run), call(run)))
+        assert len(caught) == 1, (name, [str(w.message) for w in caught])
+        assert "statistics/temperature_min.bin: all 80 facets at <= 0 K" in str(caught[0].message)
+
+
+def test_partly_failed_gpu_batch_counts_the_same_facets(tmp):
+    batch = np.arange(16, 40)
+    zero_min = physical_temperature(0)
+    zero_min[batch] = 0.0
+
+    def fill(step, values):
+        values[batch] = 50.0
+    stats = {m: v for m, v in (("min", zero_min),)}
+    root = legacy_run(tmp, fill=fill, stats=stats)
+    found = open_quiet(root)[0].legacy_checks()
+    by_rule = {f.rule: f for f in found.findings}
+    assert set(by_rule) == {"nonpositive_or_nonfinite", "fill_50K"}, found.text
+    assert by_rule["nonpositive_or_nonfinite"].n_faces == batch.size
+    assert by_rule["fill_50K"].n_faces == batch.size
+
+
+def test_50k_in_the_statistics_alone_is_found(tmp):
+    # The statistics window was padded with 50 K past the end of a short series
+    fifty = physical_temperature(0)
+    fifty[[5, 6]] = 50.0
+    root = legacy_run(tmp, stats={"min": fifty, "max": fifty, "avg": fifty})
+    shutil.rmtree(root / "temperature")
+    found = open_quiet(root)[0].legacy_checks()
+    assert rules(found) == ["fill_50K"], found.text
+    assert found.findings[0].n_faces == 2
+    assert "temperature_min, _max and _avg" in found.findings[0].text
+
+
+def test_50k_at_the_end_of_a_short_series_is_found(tmp):
+    # A series that ends early on some facets: 50 K in the last frames only
+    def fill(step, values):
+        if step >= 4:
+            values[[30, 31, 32]] = 50.0
+    root = legacy_run(tmp, fill=fill)
+    found = open_quiet(root)[0].legacy_checks()
+    assert rules(found) == ["fill_50K_tail"], found.text
+    assert found.findings[0].n_faces == 3
+    # A cold facet whose minimum is 50 K at an earlier step, or that reaches
+    # 50 K in the last frame from colder values, is not a tail fill
+    def cold(step, values):
+        values[30] = 50.0 if step == 1 else 60.0
+        values[31] = 40.0 if step == 0 else (50.0 if step == 5 else 45.0)
+    root = legacy_run(tmp, fill=cold, name="cold")
+    assert rules(open_quiet(root)[0].legacy_checks()) == []
+
+
+def test_chunked_run_checks_each_chunk(tmp):
+    batch = np.arange(8, 20)
+
+    def edit(k, what, values):
+        if k != 6:
+            return
+        values[batch] = 0.0 if what in ("min", "max", "avg") else 50.0
+    root = chunked_legacy_run(tmp, edit=edit)
+    run, _ = open_quiet(root)
+    found = run.legacy_checks()
+    by_rule = {f.rule: f for f in found.findings}
+    assert "nonpositive_or_nonfinite" in by_rule and "fill_50K" in by_rule, found.text
+    assert by_rule["fill_50K"].where.startswith("chunk_006")
+    assert by_rule["fill_50K"].n_faces == batch.size
+    assert "chunk_006/statistics/temperature_min.bin" in found.text
+    assert "chunk_003/statistics/temperature_avg.bin" in found.read
+    # The other chunks are clean
+    assert all(f.where.startswith("chunk_006") for f in found.findings), found.text
+
+
+def test_chunked_run_without_signs_reads_each_chunk(tmp):
+    root = chunked_legacy_run(tmp, chunk_steps=(3, 4), run_stats=True)
+    found = open_quiet(root)[0].legacy_checks()
+    assert found.findings == (), found.text
+    assert "chunk_001: temperature: 2 of 4 frames" in found.read
+    assert "statistics/temperature_min.bin" in found.read
+    assert "does not show that the solve completed" in found.text
+
+
+def test_only_temperature_extremes_and_means_are_checked_for_zero(tmp):
+    # A kelvin statistic that is not a temperature min/max/avg may be <= 0
+    root = legacy_run(tmp)
+    write_frame(root / "statistics" / "temperature_amplitude.bin", np.zeros(N_FACES))
+    found = open_quiet(root)[0].legacy_checks()
+    assert found.findings == (), found.text
 
 
 def test_unreadable_statistic_is_reported_not_raised(tmp):
@@ -406,6 +555,14 @@ TESTS = [
     test_physical_floor_and_varying_fields_are_not_flagged,
     test_frames_are_sampled_first_and_last_included,
     test_nonfinite_subsurface_frame_is_found,
+    test_uniform_subsurface_field_is_not_called_constant,
+    test_each_reader_runs_the_checks_on_its_own,
+    test_partly_failed_gpu_batch_counts_the_same_facets,
+    test_50k_in_the_statistics_alone_is_found,
+    test_50k_at_the_end_of_a_short_series_is_found,
+    test_chunked_run_checks_each_chunk,
+    test_chunked_run_without_signs_reads_each_chunk,
+    test_only_temperature_extremes_and_means_are_checked_for_zero,
     test_unreadable_statistic_is_reported_not_raised,
 ]
 

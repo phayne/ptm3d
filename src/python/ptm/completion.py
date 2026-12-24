@@ -23,6 +23,7 @@ marker. Both are used by :func:`ptm.runs.open`.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -146,10 +147,13 @@ class Completion:
             A folder has a marker that does not record status complete with
             exit code 0, or is malformed. The run did not finish as recorded.
         ``'interrupted write'``
-            A ``*.partial`` file is present: a write stopped part way.
+            A ``*.partial`` file is present: the run is still writing, or a
+            write stopped part way.
         ``'partly recorded'``
             Some folders of a chunked run have a complete marker and others
-            have none.
+            have none. The run is not recorded as complete, though it may
+            have finished, for example when its first chunks were made by an
+            engine that predates the marker.
         ``'no record'``
             No folder has a marker. The run predates the marker or did not
             finish, and the files cannot tell which.
@@ -316,14 +320,14 @@ def read_completion(root: Path, folders: Sequence[Path], chunked: bool) -> Compl
     elif partial:
         state = INTERRUPTED
         text = (f"interrupted write: {_plural(len(partial), 'file')} named *{PARTIAL_SUFFIX} "
-                f"(first {partial[0]}): a write stopped part way, so the run did not "
-                f"finish")
+                f"(first {partial[0]}): the run is still writing, or a write stopped "
+                f"part way")
     elif present and lacking:
         state = PARTLY_RECORDED
         names = ", ".join(m.folder for m in lacking[:5]) + (", ..." if len(lacking) > 5 else "")
-        text = (f"not complete as recorded: {len(present)} of {len(markers)} chunks record "
-                f"completion; {names} {'has' if len(lacking) == 1 else 'have'} "
-                f"{NO_RECORD_TEXT}")
+        text = (f"completion recorded in {len(present)} of {len(markers)} chunks; {names} "
+                f"{'has' if len(lacking) == 1 else 'have'} no completion record (made by "
+                f"an engine that predates it, or did not finish)")
     elif not present:
         state = NO_RECORD
         text = NO_RECORD_TEXT
@@ -401,7 +405,46 @@ def sample_steps(steps: Sequence[int], k: int = SAMPLED_FRAMES) -> List[int]:
 
 
 def _faces_text(n: int, total: int) -> str:
+    """``'all 80 facets'`` or ``'3 of 80 facets'``."""
     return f"all {total} facets" if n == total else f"{n} of {total} facets"
+
+
+#: Temperature statistics the checks read: extremes and mean of the surface
+#: and subsurface temperature, by file name.
+_KELVIN_STAT_RE = re.compile(r"^(temperature(?:_z\d+p\d{3}m)?)_(min|max|avg)\.bin$")
+
+
+@dataclass(frozen=True)
+class _Group:
+    """Files checked together: one engine run's statistics and sampled frames."""
+
+    prefix: str                         # '' for the run, 'chunk_NNN/' for a chunk
+    stats_dir: Path
+    frames: Dict[str, List[int]]        # field -> sampled steps of the run
+    written: Dict[str, int]             # field -> frames the group holds
+
+
+def _groups(run) -> List[_Group]:
+    """The run as one group, or one group per chunk plus the run's own statistics."""
+    kelvin = [spec for spec in run.fields() if spec.units == "K" and spec.steps]
+    whole = _Group("", run.path / "statistics",
+                   {spec.name: sample_steps(spec.steps) for spec in kelvin},
+                   {spec.name: len(spec.steps) for spec in kelvin})
+    if run.layout != "chunked":
+        return [whole]
+    groups = []
+    for seg in run.segments:
+        last = seg.first_step + seg.n_steps
+        frames, written = {}, {}
+        for spec in kelvin:
+            inside = [s for s in spec.steps if seg.first_step <= s < last]
+            if inside:
+                frames[spec.name] = sorted({inside[0], inside[-1]})
+                written[spec.name] = len(inside)
+        groups.append(_Group(f"{seg.path.name}/", seg.path / "statistics", frames, written))
+    if whole.stats_dir.is_dir():
+        groups.append(whole)
+    return groups
 
 
 def legacy_checks(run) -> LegacyChecks:
@@ -411,8 +454,9 @@ def legacy_checks(run) -> LegacyChecks:
     write the marker stop instead of writing such values, so for them the
     marker and the exit code are the signal, and these checks are not run.
 
-    Four rules are applied to the run's temperature products (fields and
-    statistics in kelvin):
+    The rules below are applied to the temperature statistics (the
+    ``_min``, ``_max`` and ``_avg`` files of the surface and subsurface
+    temperature) and to sampled frames of each temperature field:
 
     ``nonpositive_or_nonfinite``
         A temperature statistic, or a sampled frame of any temperature field,
@@ -422,20 +466,37 @@ def legacy_checks(run) -> LegacyChecks:
         A surface temperature statistic or sampled frame holds one value on
         every facet (a run of two or more facets). A failed GPU solve wrote
         frames of a uniform 50 K and statistics of a uniform 0 K. A solved
-        field varies across facets unless every facet had the same forcing
-        and properties.
+        surface field varies across facets unless every facet had the same
+        forcing, properties and initial state, as on a flat test mesh.
+        Subsurface fields are not checked for this: older engines seeded
+        every facet with the same initial temperature profile, and a layer
+        well below the thermal skin depth can keep that value to the last
+        bit over a short window.
     ``fill_200K``
         Facets exactly 200 K in ``temperature_min``, ``_max`` and ``_avg``
         and in every sampled temperature frame: a failed CPU column was
-        written as a constant 200 K.
+        written as a constant 200 K. A solved temperature passes exactly
+        through 200 K now and then, so all of these must agree.
     ``fill_50K``
-        Facets exactly 50 K in every sampled temperature frame: the frame
-        export wrote 50 K for a missing value.
+        Facets exactly 50 K in every sampled temperature frame, or in
+        ``temperature_min``, ``_max`` and ``_avg``: the frame export wrote
+        50 K for a missing value, and the statistics window was filled with
+        50 K past the end of a facet's series.
+    ``fill_50K_tail``
+        Facets exactly 50 K in the last sampled frame whose
+        ``temperature_min`` is exactly 50 K: a series that ended early on
+        those facets, filled with 50 K to the end of the window.
 
     A temperature that settles at a steady value, such as a permanently
     shadowed facet held at the floor set by the geothermal flux (about 24 K
     on the Moon), is constant in time on that facet, not across facets, and
     is not exactly 50 or 200 K, so it meets none of the rules.
+
+    A chunked run is checked chunk by chunk, since each chunk was written by
+    its own run of the engine and a failure is confined to it: each chunk's
+    statistics and the first and last frame it holds of each temperature
+    field, then the run's own statistics, if merged, with frames sampled
+    over the whole run.
 
     Parameters
     ----------
@@ -448,14 +509,15 @@ def legacy_checks(run) -> LegacyChecks:
 
     Notes
     -----
-    Cost: the temperature statistics (``temperature_min``, ``_max``,
-    ``_avg`` and any subsurface temperature statistics), and up to
-    :data:`SAMPLED_FRAMES` frames of each temperature field, spread evenly
-    over its steps with the first and last included, each ``4 * n_faces``
-    bytes. A 2.4 million facet run with one temperature field reads about
-    110 MB. Frames not sampled are not read, so a fill confined to steps
-    between the samples is missed, and the frame rules say "every sampled
-    frame", not every frame.
+    Cost: each temperature statistic, and up to :data:`SAMPLED_FRAMES` frames
+    of each temperature field spread evenly over its steps (first and last
+    included), plus, for a chunked run, each chunk's temperature statistics
+    and two frames per chunk and field. Each file is ``4 * n_faces`` bytes.
+    A 2.4 million facet single run with surface temperature only reads 11
+    files, about 105 MB; each chunk adds 5 files, about 48 MB. Frames not
+    sampled are not read, so a fill confined to steps between the samples is
+    missed, and the frame rules say "every sampled frame", not every frame.
+    No rule detects a failed solve that left plausible values behind.
     """
     n = run.n_faces
     if run.completion.complete:
@@ -485,90 +547,119 @@ def legacy_checks(run) -> LegacyChecks:
     def is_constant(values: np.ndarray) -> bool:
         return n >= 2 and bool(np.all(values == values[0])) and bool(np.isfinite(values[0]))
 
-    # Statistics in kelvin, one finding per file
-    stats = {}
-    for spec in run.stats():
-        if spec.units != "K":
-            continue
-        values = values_of(spec.path, "statistics file")
-        if values is None:
-            continue
-        where = rel(spec.path)
-        read.append(where)
-        bad = n_nonpositive(values)
-        if bad:
-            findings.append(LegacyFinding(
-                "nonpositive_or_nonfinite", where, bad,
-                f"{where}: {_faces_text(bad, n)} at <= 0 K or not finite"))
-        if spec.field == "temperature":
-            if is_constant(values):
-                findings.append(LegacyFinding(
-                    "constant_field", where, n,
-                    f"{where}: one value, {float(values[0]):g} K, on all {n} facets"))
-            stats[spec.moment] = values
+    def stats_equal(stats: Dict[str, np.ndarray], value: np.float32) -> Optional[np.ndarray]:
+        if not all(m in stats for m in ("min", "max", "avg")):
+            return None
+        return (stats["min"] == value) & (stats["max"] == value) & (stats["avg"] == value)
 
-    # Sampled frames of each field in kelvin, one finding per field and rule
-    surface: List[np.ndarray] = []
-    for spec in run.fields():
-        if spec.units != "K" or not spec.steps:
-            continue
-        got, bad_steps, bad_max, flat_steps, flat_values = 0, [], 0, [], []
-        for step in sample_steps(spec.steps):
-            values = values_of(run._frames[spec.name][step], "frame")
+    for group in _groups(run):
+        p = group.prefix
+
+        # Temperature statistics, one finding per file
+        stats: Dict[str, np.ndarray] = {}
+        names = (sorted(f.name for f in group.stats_dir.iterdir() if f.is_file())
+                 if group.stats_dir.is_dir() else [])
+        for name in names:
+            match = _KELVIN_STAT_RE.match(name)
+            if match is None:
+                continue
+            values = values_of(group.stats_dir / name, "statistics file")
             if values is None:
                 continue
-            got += 1
+            where = rel(group.stats_dir / name)
+            read.append(where)
             bad = n_nonpositive(values)
             if bad:
-                bad_steps.append(step)
-                bad_max = max(bad_max, bad)
-            if spec.name == "temperature":
-                surface.append(values)
+                findings.append(LegacyFinding(
+                    "nonpositive_or_nonfinite", where, bad,
+                    f"{where}: {_faces_text(bad, n)} at <= 0 K or not finite"))
+            if match.group(1) == "temperature":
                 if is_constant(values):
-                    flat_steps.append(step)
-                    flat_values.append(float(values[0]))
-        read.append(f"{spec.name}: {got} of {len(spec.steps)} frames")
-        if bad_steps:
-            findings.append(LegacyFinding(
-                "nonpositive_or_nonfinite", spec.name, bad_max,
-                f"{spec.name}: {len(bad_steps)} of {got} sampled frames hold values "
-                f"<= 0 K or not finite (up to {_faces_text(bad_max, n)}, first at "
-                f"step {bad_steps[0]})"))
-        if flat_steps:
-            shown = ", ".join(f"{v:g}" for v in dict.fromkeys(flat_values)) + " K"
-            findings.append(LegacyFinding(
-                "constant_field", spec.name, n,
-                f"{spec.name}: {len(flat_steps)} of {got} sampled frames hold one value "
-                f"on all {n} facets ({shown}; first at step {flat_steps[0]})"))
+                    findings.append(LegacyFinding(
+                        "constant_field", where, n,
+                        f"{where}: one value, {float(values[0]):g} K, on all {n} facets"))
+                stats[match.group(2)] = values
 
-    # Per-facet fills in the surface temperature
-    frames = np.vstack(surface) if surface else None
-    if frames is not None:
-        at50 = np.all(frames == _FRAME_FILL_K, axis=0)
+        # Sampled frames of each temperature field, one finding per field and rule
+        surface: List[np.ndarray] = []
+        for field, steps in group.frames.items():
+            got, bad_steps, bad_max, flat_steps, flat_values = 0, [], 0, [], []
+            for step in steps:
+                values = values_of(run._frames[field][step], "frame")
+                if values is None:
+                    continue
+                got += 1
+                bad = n_nonpositive(values)
+                if bad:
+                    bad_steps.append(step)
+                    bad_max = max(bad_max, bad)
+                if field == "temperature":
+                    surface.append(values)
+                    if is_constant(values):
+                        flat_steps.append(step)
+                        flat_values.append(float(values[0]))
+            read.append(f"{p.rstrip('/') + ': ' if p else ''}{field}: {got} of "
+                        f"{group.written[field]} frames")
+            if bad_steps:
+                findings.append(LegacyFinding(
+                    "nonpositive_or_nonfinite", f"{p}{field}", bad_max,
+                    f"{p}{field}: {len(bad_steps)} of {got} sampled frames hold values "
+                    f"<= 0 K or not finite (up to {_faces_text(bad_max, n)}, first at "
+                    f"step {bad_steps[0]})"))
+            if flat_steps:
+                shown = ", ".join(f"{v:g}" for v in dict.fromkeys(flat_values)) + " K"
+                findings.append(LegacyFinding(
+                    "constant_field", f"{p}{field}", n,
+                    f"{p}{field}: {len(flat_steps)} of {got} sampled frames hold one value "
+                    f"on all {n} facets ({shown}; first at step {flat_steps[0]})"))
+
+        # Per-facet fills in the surface temperature
+        frames = np.vstack(surface) if surface else None
+        k_frames = 0 if frames is None else frames.shape[0]
+        stat_names = f"{p}statistics/temperature_min, _max and _avg"
+
+        in_frames = None if frames is None else np.all(frames == _FRAME_FILL_K, axis=0)
+        in_stats = stats_equal(stats, _FRAME_FILL_K)
+        parts = []
+        if in_frames is not None and in_frames.any():
+            parts.append(f"{int(in_frames.sum())} in every one of {k_frames} sampled frames")
+        if in_stats is not None and in_stats.any():
+            parts.append(f"{int(in_stats.sum())} in {stat_names}")
+        at50 = np.zeros(n, dtype=bool)
+        for mask in (in_frames, in_stats):
+            if mask is not None:
+                at50 |= mask
         if at50.any():
             k = int(at50.sum())
             findings.append(LegacyFinding(
-                "fill_50K", "temperature frames", k,
-                f"temperature: {_faces_text(k, n)} exactly 50 K in every one of "
-                f"{frames.shape[0]} sampled frames"))
-    have_stats = all(m in stats for m in ("min", "max", "avg"))
-    at200 = None
-    if have_stats:
-        at200 = ((stats["min"] == _CPU_FILL_K) & (stats["max"] == _CPU_FILL_K)
-                 & (stats["avg"] == _CPU_FILL_K))
-        basis = "temperature_min, _max and _avg"
-        if frames is not None:
-            at200 &= np.all(frames == _CPU_FILL_K, axis=0)
-            basis += f" and every one of {frames.shape[0]} sampled frames"
-    elif frames is not None:
-        at200 = np.all(frames == _CPU_FILL_K, axis=0)
-        basis = (f"every one of {frames.shape[0]} sampled frames (temperature "
-                 f"statistics absent)")
-    if at200 is not None and at200.any():
-        k = int(at200.sum())
-        findings.append(LegacyFinding(
-            "fill_200K", "temperature", k,
-            f"temperature: {_faces_text(k, n)} exactly 200 K in {basis}"))
+                "fill_50K", f"{p}temperature", k,
+                f"{p}temperature: {_faces_text(k, n)} exactly 50 K ({'; '.join(parts)})"))
+
+        if frames is not None and "min" in stats:
+            tail = (frames[-1] == _FRAME_FILL_K) & (stats["min"] == _FRAME_FILL_K) & ~at50
+            if tail.any():
+                k = int(tail.sum())
+                findings.append(LegacyFinding(
+                    "fill_50K_tail", f"{p}temperature", k,
+                    f"{p}temperature: {_faces_text(k, n)} exactly 50 K in the last sampled "
+                    f"frame with a minimum of exactly 50 K in {p}statistics/"
+                    f"temperature_min (a series that ended early)"))
+
+        at200 = stats_equal(stats, _CPU_FILL_K)
+        if at200 is not None:
+            basis = stat_names
+            if frames is not None:
+                at200 &= np.all(frames == _CPU_FILL_K, axis=0)
+                basis += f" and every one of {k_frames} sampled frames"
+        elif frames is not None:
+            at200 = np.all(frames == _CPU_FILL_K, axis=0)
+            basis = (f"every one of {k_frames} sampled frames ({p}statistics/temperature "
+                     f"statistics absent)")
+        if at200 is not None and at200.any():
+            k = int(at200.sum())
+            findings.append(LegacyFinding(
+                "fill_200K", f"{p}temperature", k,
+                f"{p}temperature: {_faces_text(k, n)} exactly 200 K in {basis}"))
 
     head = ("Checks for a run without a completion record (heuristics; "
             f"read {'; '.join(read) or 'nothing'})")
@@ -578,5 +669,7 @@ def legacy_checks(run) -> LegacyChecks:
         text = (f"{head}: {'; '.join(f.text for f in findings)}. These match the "
                 f"values older engines wrote where they computed no temperature.")
     else:
-        text = f"{head}: none of the signs of a failed solve was found."
+        text = (f"{head}: none of the values older engines wrote where they computed no "
+                f"temperature (0 K, 50 K, 200 K, a uniform field) was found in the files "
+                f"read. This does not show that the solve completed.")
     return LegacyChecks(True, tuple(findings), tuple(read), tuple(not_read), text)
