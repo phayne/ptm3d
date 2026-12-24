@@ -961,12 +961,6 @@ void RadiositySolver::setSolarSourceAlbedoBatch(
     checkSourceAlbedoGPURepresentable();
 }
 
-void RadiositySolver::clearSolarSourceAlbedo() {
-    solar_albedo_source_.clear();
-    solar_albedo_source_batch_.clear();
-    src_albedo_gpu_ok_ = true;
-}
-
 // The GPU kernel forms solar_source[i] = reflectivity[i] solar_flux[i] with the
 // operator albedo A_op as reflectivity. A source albedo A_src different from A_op
 // is applied by scaling the uploaded flux by A_src/A_op, which is undefined as
@@ -2779,12 +2773,6 @@ FaceClassification FaceSelector::classify(
     }
 
     return result;
-}
-
-FaceClassification FaceSelector::classifyGeometric() {
-    // Without illumination every shadow fraction is 0
-    std::vector<std::vector<double>> empty_illum;
-    return classify(empty_illum);
 }
 
 std::vector<double> FaceSelector::computeShadowFractions(

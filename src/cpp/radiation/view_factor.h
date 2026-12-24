@@ -95,9 +95,6 @@ public:
     /// Columns and values of the stored entries of one row.
     void getRow(int row, std::vector<int>& cols, std::vector<double>& vals) const;
 
-    /// Number of stored entries in one row, 0 for a row out of range.
-    int getRowNNZ(int row) const;
-
     /// y = F x.
     void matvec(const std::vector<double>& x, std::vector<double>& y) const;
 
@@ -184,13 +181,6 @@ public:
      */
     ViewFactorMatrix computeSubset(const std::vector<int>& face_indices);
 
-    /// F_ij for one pair, near or far, with occlusion. Not called in the tree.
-    double computePair(int face_i, int face_j);
-
-    /// 1 minus the sum of F_ij over faces within search_radius_factor times
-    /// the square root of the mean face area. Not called in the tree.
-    double computeSkyViewFactor(int face_idx);
-
     /// Print and reset the count of near-field values limited to their
     /// physical bound. The counters are shared with the H-matrix builder, so
     /// the report names this builder. Prints nothing if the limit never acted.
@@ -227,9 +217,6 @@ private:
     double computeSubdivision(int face_i, int face_j, int order);
     // Near or far by isNearFieldPair(), then one of the two above
     double computeAdaptive(int face_i, int face_j);
-
-    // computeAdaptive() with the pair geometry already known. Not called in the tree.
-    double computeWithPrecomputed(int face_i, int face_j, const PrecomputedGeometry& geom);
 
     // F_ij for the selected partners of face_i, with the occlusion rays of the
     // far pairs traced in packets. Returns the (j, F_ij) pairs that pass the
@@ -270,8 +257,6 @@ private:
 
     // Face centers, outward normals and areas, the spatial grid and the cluster tree
     void precomputeFaceData();
-
-    double computeFaceArea(int face_idx);  // [m^2]
 
     static std::array<double, 3> subtract(const std::array<double, 3>& a,
                                           const std::array<double, 3>& b);
