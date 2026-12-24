@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **GPU host profile written only by `--calibrate-gpu` (changes no simulation result):** the
+  in-run auto-calibration of an ordinary GPU run wrote its measurement both to the per-grid cache
+  and to the host profile `~/.ptm3d/machine_profile.json`, so the last grid any run calibrated, a
+  small test mesh included, silently replaced the host's profile, with no copy of the old one. An
+  ordinary run now writes only its grid's entry in `calib_cache/` and leaves the host profile
+  unchanged. `ptm_thermal_sim --calibrate-gpu` is the only writer of the host profile, and it
+  first keeps the previous file as `machine_profile.json.bak-<UTC time stamp>`. Profile files are
+  written to a temporary file and renamed into place, and they now record the engine that produced
+  them (version and commit) and `pass_complete`, written last (schema 3). A schema-3 profile
+  without `pass_complete: 1`, or with a non-finite value, a negative cost, or a ceiling above
+  50,000 timesteps, is reported and ignored; the run then starts each GPU solve at the
+  conservative 50 timesteps per launch and sizes later launches from the duration of earlier ones,
+  as it does with no profile. Schema-2 profiles load as before. A manual calibration's ceiling is
+  never above that 50,000-timestep limit. New checks in `test_machine_profile`.
+
 - **Output files: the remaining product writers are checked (exit code 1 on a failed write):**
   after the earlier change to output writes, several writers still wrote in place and did not
   check the final flush. A failed or short write of `statistics/effective_albedo.bin` or

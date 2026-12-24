@@ -222,6 +222,11 @@ cmake --build build --target ptm_thermal_sim ptm_gpu_selfcheck -j
 # One-time per host: profile the safe GPU dispatch limits:
 ./build/bin/ptm_thermal_sim --calibrate-gpu     # writes ~/.ptm3d/machine_profile.json
 ```
+Only `--calibrate-gpu` writes the host profile, and it keeps the previous file as
+`machine_profile.json.bak-<UTC time stamp>`. A GPU simulation measures its own grid before the
+first solve and stores the result in `~/.ptm3d/calib_cache/`, reused by later runs on the same
+grid; it never changes the host profile. A stored limit is an upper bound only: every GPU solve
+starts at 50 timesteps per launch and sizes the following launches from the duration of earlier ones.
 On macOS, `-DENABLE_GPU=ON` is accepted as an alias for `PTM_ENABLE_GPU`. On Apple Silicon use
 the CPU build.
 
@@ -260,8 +265,8 @@ Three precautions apply on each machine.
    ```
    At startup the model reads `pmset -g custom` and prints a warning if sleep is enabled. It
    does not change any setting.
-2. Calibrate the GPU dispatch limits (`--calibrate-gpu`, above). Without a calibration,
-   conservative limits are used and the log reports this.
+2. Calibrate the GPU dispatch limits (`--calibrate-gpu`, above). Without a usable profile
+   (none, incomplete or implausible), conservative limits are used and the log reports this.
 3. Use the chunked runner for any long simulation. It stops a run that has stalled and keeps
    the log of the failed attempt when the run is repeated.
    ```bash
