@@ -276,7 +276,8 @@ def test_statistic_figure(tmp):
     assert record["rendered"]["limits"] == [float(values.min()), float(values.max())]
     caption = (tmp / "tmax.caption.md").read_text()
     assert "computed from the values the solve left, without a check: 0 K" in caption
-    assert "200 K for a failed CPU column, and a NaN mean" in caption
+    assert "or a streamed step was missing, 50 K where a CPU facet failed" in caption
+    assert "200 K for a failed CPU column, and a NaN or infinite mean" in caption
 
 
 def test_local_patch_is_drawn_in_plan_view(tmp):
@@ -567,7 +568,9 @@ def test_completion_state_is_in_the_caption_and_record(tmp):
     assert done["state"] == "complete" and done["engines"] == ["abc1234"], done
     caption = (tmp / "done_fig.caption.md").read_text()
     assert "Completion record:" not in caption and "50 K, unmarked" not in caption
-    assert "The run records that it finished" in caption, caption
+    assert ("The run records that it finished (engine abc1234). Engines built from the "
+            "main branch since fc531c7 write no placeholder temperature; a build of "
+            "209774d before that merge could.") in caption, caption
     result = export.figure(root, "temperature", tmp / "done_stat", stat="max")
     assert "The run records that it finished" in (tmp / "done_stat.caption.md").read_text()
     assert result.provenance["call"]["allow_incomplete"] is False
@@ -594,6 +597,15 @@ def test_run_that_did_not_finish_is_refused_unless_asked(tmp):
         assert not list(tmp.glob("m.*"))
     result = export.figure(run, "temperature", tmp / "c", step=0, allow_incomplete=True)
     assert result.provenance["call"]["allow_incomplete"] is True
+    assert export._marked_title("T", result.provenance["run"]["completion"]) == \
+        "T (run NOT complete)"
+    assert export._marked_title("", result.provenance["run"]["completion"]) == \
+        "(run NOT complete)"
+    assert export._marked_title("T", {"state": "no record"}) == "T"
+    assert result.provenance["rendered"]["title"].endswith("(run NOT complete)")
+    result = export.figure(run, "temperature", tmp / "e", step=0, title="",
+                           allow_incomplete=True)
+    assert result.provenance["rendered"]["title"] == "(run NOT complete)"
     assert result.provenance["run"]["completion"]["state"] == "not complete"
     caption = (tmp / "c.caption.md").read_text()
     assert "Completion record: NOT complete: run_complete.txt records" in caption, caption

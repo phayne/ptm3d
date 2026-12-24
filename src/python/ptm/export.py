@@ -218,17 +218,29 @@ def _axis_text(label: str, units: Optional[str], plain: bool = False) -> str:
     return f"{label} ({table.get(units, units)})"
 
 
-def _fill_note(units: Optional[str], stat: Optional[str], complete: bool = False) -> str:
+#: Added to the title of a figure or movie made with allow_incomplete=True.
+INCOMPLETE_TITLE_MARK = "(run NOT complete)"
+
+
+def _marked_title(text: str, done: Dict[str, Any]) -> str:
+    """The title, marked when the run's record says it did not finish."""
+    if done["state"] not in REFUSED_STATES:
+        return text
+    return f"{text} {INCOMPLETE_TITLE_MARK}" if text else INCOMPLETE_TITLE_MARK
+
+
+def _fill_note(units: Optional[str], stat: Optional[str],
+               done: Optional[Dict[str, Any]] = None) -> str:
     """Sentence on the engine's unmarked fill values for a field.
 
-    For a run recorded as complete, the temperature sentence says that the
-    engines built from main since the completion record stop rather than
-    write a placeholder. For any other run it says what older engines wrote.
+    For a run recorded as complete, the temperature sentence names the
+    run's engine and says which engines write no placeholder. For any other
+    run it says what older engines wrote.
     """
-    if units == "K" and complete:
-        return ("The run records that it finished; an engine built from the main "
-                "branch since the completion record was added writes no placeholder "
-                "temperature.")
+    if units == "K" and done is not None and done["complete"]:
+        return (f"The run records that it finished (engine {', '.join(done['engines'])}). "
+                f"Engines built from the main branch since fc531c7 write no placeholder "
+                f"temperature; a build of 209774d before that merge could.")
     if units == "K" and stat is None:
         return ("An engine without the completion record wrote 50 K, unmarked, for a "
                 "temperature that was missing, not finite, at or below 0 K or at or "
@@ -236,9 +248,9 @@ def _fill_note(units: Optional[str], stat: Optional[str], complete: bool = False
     if units == "K":
         return ("Temperature statistics of an engine without the completion record "
                 "were computed from the values the solve left, without a check: 0 K "
-                "where a GPU batch failed, 50 K where a CPU facet failed or a step was "
-                "missing, 200 K for a failed CPU column, and a NaN mean where a value "
-                "was not finite.")
+                "where a GPU batch failed or a streamed step was missing, 50 K where a "
+                "CPU facet failed or an in-memory step was missing, 200 K for a failed "
+                "CPU column, and a NaN or infinite mean where a value was not finite.")
     if units == "W/m^2":
         return ("A missing flux is written as 0 and is not marked, so it "
                 "cannot be told from a facet in shadow.")
@@ -631,6 +643,7 @@ def _caption(what: str, view_record: Dict[str, Any], lo: float, hi: float,
     """Caption draft: what is drawn, how, its limits, and the run's completion record."""
     complete = bool(done and done["complete"])
     record = "" if done is None or complete else f" Completion record: {done['text']}."
+    note = _fill_note(units, stat, done)
     unit_text = f" {_UNIT_PLAIN.get(units, units)}" if units else ""
     if view_record["view"] == "map":
         how = ("Equirectangular map in planetocentric latitude and east "
@@ -667,7 +680,7 @@ def _caption(what: str, view_record: Dict[str, Any], lo: float, hi: float,
         f"engine wrote, with no interpolation. Where facets are smaller than a "
         f"pixel, each pixel shows the last facet drawn over it, so an extreme "
         f"on a facet smaller than a pixel can be hidden. {scale} The color "
-        f"scale has {levels} levels.{gray} {_fill_note(units, stat, complete)}{fill}"
+        f"scale has {levels} levels.{gray} {note}{fill}"
         f"{extra}{record}\n")
 
 
@@ -726,8 +739,9 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
     allow_incomplete : bool, optional
         Make the figure of a run whose completion marker records that it did
         not finish, or that holds a partial file. Default False, which
-        raises instead. The caption and the record give the run's completion
-        state in every case.
+        raises instead. The title of such a figure ends with "(run NOT
+        complete)", also when ``title`` is empty. The caption and the record
+        give the run's completion state in every case.
 
     Returns
     -------
@@ -786,6 +800,7 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
         scene = _scene(run, view, cmap, units, _axis_text(label, units), lo, hi,
                        values, width_in, values[np.isfinite(values)])
         text = default_title if title is None else title
+        text = _marked_title(text, done)
         if text:
             scene.ax.set_title(text)
         pubstyle.save(scene.fig, outputs[0], dpi=dpi)
@@ -811,7 +826,7 @@ def figure(run: Union[runs.Run, str, os.PathLike], field: str,
         "inputs_context": _context_record(run, scene.view_record),
         "rendered": dict(scene.view_record, limits=[lo, hi],
                          limits_source=limits_source, label=label, units=units,
-                         **counts),
+                         title=text, **counts),
         "outputs": {p.name: _sha256_file(p) for p in outputs[:3]},
     }
     _write_json(outputs[3], record)
@@ -928,7 +943,8 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
         h_px = 2 * int(round(scene.fig.get_figheight() * dpi / 2.0))
         scene.fig.set_size_inches(w_px / dpi, h_px / dpi)
         scene.fig.set_dpi(dpi)
-        title = scene.ax.set_title(f"{label}, {_utc_text(run.times().utc[steps[0]])}")
+        title = scene.ax.set_title(_marked_title(
+            f"{label}, {_utc_text(run.times().utc[steps[0]])}", done))
         scene.fig.tight_layout()
         writer = ffmpeg.write_frames(
             str(partial), (w_px, h_px), fps=fps, codec="libx264",
@@ -941,7 +957,7 @@ def animation(run: Union[runs.Run, str, os.PathLike], field: str,
                 for key, n in _counts(values, lo, hi).items():
                     totals[key] += n
                 scene.collection.set_array(np.ma.masked_invalid(values[scene.facet]))
-                title.set_text(f"{label}, {_utc_text(run.times().utc[s])}")
+                title.set_text(_marked_title(f"{label}, {_utc_text(run.times().utc[s])}", done))
                 scene.fig.canvas.draw()
                 rgba = np.asarray(scene.fig.canvas.buffer_rgba())
                 if rgba.shape[:2] != (h_px, w_px):
