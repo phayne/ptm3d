@@ -1945,58 +1945,6 @@ bool isOpenCLAvailable() {
     return (err == CL_SUCCESS && num_platforms > 0);
 }
 
-void printOpenCLInfo(std::ostream& out) {
-    cl_uint num_platforms = 0;
-    cl_int err = clGetPlatformIDs(0, nullptr, &num_platforms);
-
-    if (err != CL_SUCCESS || num_platforms == 0) {
-        out << "No OpenCL platforms found.\n";
-        return;
-    }
-
-    std::vector<cl_platform_id> platforms(num_platforms);
-    clGetPlatformIDs(num_platforms, platforms.data(), nullptr);
-
-    out << "OpenCL Platforms: " << num_platforms << "\n";
-
-    for (cl_uint p = 0; p < num_platforms; ++p) {
-        char buffer[256];
-        clGetPlatformInfo(platforms[p], CL_PLATFORM_NAME, sizeof(buffer), buffer, nullptr);
-        out << "\nPlatform " << p << ": " << buffer << "\n";
-
-        clGetPlatformInfo(platforms[p], CL_PLATFORM_VENDOR, sizeof(buffer), buffer, nullptr);
-        out << "  Vendor: " << buffer << "\n";
-
-        clGetPlatformInfo(platforms[p], CL_PLATFORM_VERSION, sizeof(buffer), buffer, nullptr);
-        out << "  Version: " << buffer << "\n";
-
-        // Get devices
-        cl_uint num_devices = 0;
-        err = clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_ALL, 0, nullptr, &num_devices);
-        if (err == CL_SUCCESS && num_devices > 0) {
-            std::vector<cl_device_id> devices(num_devices);
-            clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_ALL, num_devices, devices.data(), nullptr);
-
-            for (cl_uint d = 0; d < num_devices; ++d) {
-                clGetDeviceInfo(devices[d], CL_DEVICE_NAME, sizeof(buffer), buffer, nullptr);
-                out << "  Device " << d << ": " << buffer << "\n";
-
-                cl_device_type type;
-                clGetDeviceInfo(devices[d], CL_DEVICE_TYPE, sizeof(type), &type, nullptr);
-                out << "    Type: " << ((type & CL_DEVICE_TYPE_GPU) ? "GPU" : "CPU") << "\n";
-
-                cl_ulong mem;
-                clGetDeviceInfo(devices[d], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(mem), &mem, nullptr);
-                out << "    Memory: " << (mem / (1024*1024)) << " MB\n";
-
-                cl_uint units;
-                clGetDeviceInfo(devices[d], CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(units), &units, nullptr);
-                out << "    Compute Units: " << units << "\n";
-            }
-        }
-    }
-}
-
 ThermalOpenCLSolver::ThermalOpenCLSolver(size_t n_faces, size_t n_layers,
                                          const ThermalOpenCLConfig& config)
     : n_faces_(n_faces)
@@ -2187,7 +2135,7 @@ void ThermalOpenCLSolver::buildKernels() {
                      "(validated default)\n";
     }
 
-    // Built here rather than with context_->buildProgram(), which throws (see
+    // Built with the C API directly, which does not throw (see
     // PTM_OPENCL_NO_THROW above).
     const char* src = source.c_str();
     size_t len = source.size();

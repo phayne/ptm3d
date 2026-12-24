@@ -567,8 +567,8 @@ bool BVHRayTracer::initialize(const OpenCLDeviceInfo& device_handle) {
 void BVHRayTracer::buildKernels() {
     std::string source = getBVHKernelSource();
 
-    // Built here rather than through OpenCLContext::buildProgram, whose
-    // CL_CHECK exceptions cause problems across shared-library boundaries on macOS
+    // Built with the C API directly: CL_CHECK exceptions cause problems across
+    // shared-library boundaries on macOS
     const char* src = source.c_str();
     size_t len = source.size();
 

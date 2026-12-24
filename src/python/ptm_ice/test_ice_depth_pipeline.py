@@ -26,21 +26,6 @@ def write_binary_temperature_file(path: str, data: np.ndarray, dtype: str) -> No
     data.astype(dtype).tofile(path)
 
 
-def write_vtk_temperature_file(path: str, temps: np.ndarray) -> None:
-    """Write an ASCII legacy VTK file with one ``SCALARS temperature_0`` block."""
-    n_faces = temps.size
-    with open(path, 'w') as f:
-        f.write("# vtk DataFile Version 3.0\n")
-        f.write("Temperature test\n")
-        f.write("ASCII\n")
-        f.write("DATASET UNSTRUCTURED_GRID\n")
-        f.write(f"CELL_DATA {n_faces}\n")
-        f.write("SCALARS temperature_0 float 1\n")
-        f.write("LOOKUP_TABLE default\n")
-        for val in temps:
-            f.write(f"{val:.6f}\n")
-
-
 @pytest.fixture
 def temp_dir():
     """Temporary directory, removed after the test."""

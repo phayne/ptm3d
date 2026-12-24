@@ -430,16 +430,6 @@ namespace ptm {
             void exportFinalAnalysis();
 
             /**
-             * @brief Write a sampled illustration of transport, not the model's transport.
-             *
-             * Every 100th face pair within 0.5 R_Europa gets exp(-d / (0.1 R_Europa)),
-             * written where it exceeds 0.01. Not called by the program.
-             *
-             * @param filename Output CSV file
-             */
-            void exportTransportMatrix(const std::string& filename);
-
-            /**
              * @brief Write per-face fields of one frame or snapshot as binary files.
              *
              * Each field goes to <output_dir>/<name>/<name>_<NNNN>.bin as a uint32

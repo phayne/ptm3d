@@ -291,19 +291,6 @@ double AlbedoManager::interpolate(double lat_deg, double lon_deg) const {
     return std::max(0.0, std::min(1.0, albedo));
 }
 
-double AlbedoManager::getAlbedoAtLocation(double lat_deg, double lon_deg) const {
-    if (!initialized_) {
-        std::cerr << "[AlbedoManager] Warning: not initialized, returning default" << std::endl;
-        return default_albedo_;
-    }
-
-    if (!has_map_) {
-        return default_albedo_;
-    }
-
-    return interpolate(lat_deg, lon_deg);
-}
-
 std::vector<double> AlbedoManager::getAlbedosForMesh(const std::shared_ptr<Mesh>& mesh) const {
     if (!mesh) {
         return std::vector<double>();

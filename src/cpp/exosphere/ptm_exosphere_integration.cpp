@@ -584,41 +584,6 @@ bool PTMExosphereIntegration::loadMesh(const std::string& mesh_file) {
         std::cout << "Analysis exported to: " << filename << std::endl;
     }
     
-    void PTMExosphereIntegration::exportTransportMatrix(const std::string& filename) {
-        // Not the model's transport: exp(-d / (0.1 R_Europa)) on a sample of
-        // face pairs, for illustration
-        
-        std::ofstream file(filename);
-        if (!file.is_open()) {
-            std::cerr << "Failed to open transport matrix file!" << std::endl;
-            return;
-        }
-        
-        file << "# Transport matrix (fraction of mass from face i to face j)\n";
-        file << "# Format: i, j, transport_fraction\n";
-        
-        size_t num_faces = mesh_->faces.size();
-        for (size_t i = 0; i < num_faces; i += 100) {  // Sample every 100th face
-            for (size_t j = 0; j < num_faces; j += 100) {
-                double distance = exosphere_model_->getState().thermal_velocity[i] > 0 ? 
-                    // face_centers_ is in meters, mesh_->face_centers in mesh units
-                    std::sqrt(std::pow(face_centers_[i][0] - face_centers_[j][0], 2) +
-                             std::pow(face_centers_[i][1] - face_centers_[j][1], 2) +
-                             std::pow(face_centers_[i][2] - face_centers_[j][2], 2)) : 0.0;
-                
-                if (distance > 0 && distance < constants::EUROPA_RADIUS * 0.5) {
-                    double transport = std::exp(-distance / (constants::EUROPA_RADIUS * 0.1));
-                    if (transport > 0.01) {
-                        file << i << ", " << j << ", " << transport << "\n";
-                    }
-                }
-            }
-        }
-        
-        file.close();
-        std::cout << "Transport matrix exported to: " << filename << std::endl;
-    }
-
     void PTMExosphereIntegration::exportTimestepVTU(int timestep_idx, double time_value) {
         const auto& state = exosphere_model_->getState();
         size_t num_faces = mesh_->faces.size();

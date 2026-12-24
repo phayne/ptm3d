@@ -2070,10 +2070,10 @@ static bool parseCliDouble(const std::string& flag, const char* text, double& ou
 /**
  * @brief Heat capacity cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1).
  *
- * The polynomial of thermal_property_map.cpp (cpAtT), without its replacement
+ * The polynomial of planetary_properties.h (cpAtT), without its replacement
  * of values below 100 J kg^-1 K^-1 by 600. With cpCoeff empty, as for every
  * generic body, the result is cp0.
- * @note Keep in step with cpAtT in thermal_property_map.cpp.
+ * @note Keep in step with cpAtT in planetary_properties.h.
  *
  * @param planet  Body properties
  * @param T       Temperature [K]

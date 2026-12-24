@@ -216,28 +216,6 @@ struct HRaster {
     }
 };
 
-/**
- * @brief Heat capacity cp(T) [J kg^-1 K^-1].
- *
- * cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1) (Hayne et al., 2017, Eq. A6).
- * Values below 100 are replaced by 600 J kg^-1 K^-1, as in the Profile
- * constructor of the thermal model.
- *
- * @param props Body properties holding cp0 and cpCoeff
- * @param T     Temperature [K]
- * @return Heat capacity [J kg^-1 K^-1], at least 100.
- */
-double cpAtT(const thermal::ThermophysicalProperties& props, double T) {
-    double cp = props.cp0;
-    double T_pow = T;
-    for (size_t j = 0; j < props.cpCoeff.size(); ++j) {
-        cp += props.cpCoeff[j] * T_pow;
-        T_pow *= T;
-    }
-    if (cp < 100.0) cp = 600.0;
-    return cp;
-}
-
 /// Depth-averaged properties of a column with e-folding depth H.
 struct EffectiveProps {
     double k_eff;    // Weighted mean contact conductivity [W m^-1 K^-1]

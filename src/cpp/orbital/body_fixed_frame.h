@@ -54,9 +54,6 @@ public:
         double t_seconds,
         const std::array<double, 3>& body_pos_ecliptic) const;
 
-    /// Unit spin pole in the J2000 ecliptic frame
-    const std::array<double, 3>& spinPoleEcliptic() const { return spin_pole_ecliptic_; }
-
     /// Rotation angle omega t since the spin epoch [rad]. W0 is in the reference axes.
     double getRotationAngle(double t_seconds) const;
 

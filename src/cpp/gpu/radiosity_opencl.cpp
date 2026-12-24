@@ -825,8 +825,8 @@ bool RadiosityOpenCLSolver::initialize(const OpenCLDeviceInfo& device_handle) {
 void RadiosityOpenCLSolver::buildKernels() {
     std::string source = getRadiosityKernelSource();
 
-    // Build program manually (not using context_->buildProgram to avoid exception issues
-    // with CL_CHECK macro across shared library boundaries on macOS)
+    // Build program with the C API directly (CL_CHECK exceptions cause problems
+    // across shared library boundaries on macOS)
     const char* src = source.c_str();
     size_t len = source.size();
 

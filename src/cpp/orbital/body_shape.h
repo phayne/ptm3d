@@ -44,11 +44,6 @@ struct BodyShape {
         return radius_km;
     }
 
-    /// Mean radius [m]
-    double meanRadiusMeters() const {
-        return meanRadiusKm() * 1000.0;
-    }
-
     /// True if the parameters of the selected type are set (positive radii, or a mesh path)
     bool isValid() const {
         switch (type) {

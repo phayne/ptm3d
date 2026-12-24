@@ -78,6 +78,10 @@
   is checked against the 1.5 x threshold bound that the limit guarantees, because with the
   shorter hops it overshoots by 1.6 x, not the 2 x it was required to reach before.
 
+- **Removed: unused functions of the thermal solver:** four functions no code calls
+  (`Planet::loadThermalInertiaMap` and `getThermalInertia`, `Model::eventLimitedDt`,
+  `initializeBatchGrid`), two unused accessors and two file-scope helpers. Results are unchanged.
+
 - **Beamed emission: micro-facets weighted by their true area (changes results with
   `radiation.beaming: true`):** the directional emission factor chi of the Smith (1967) roughness
   model averaged over the slope distribution without the factor sqrt(1 + p^2 + q^2), the true
@@ -143,6 +147,11 @@
   partners, and a run that sets `PTM_HMATRIX_VF_REPLACE` without loading a view-factor file
   stops instead of building a sparse matrix that Gauss-Seidel would solve in place of the
   replacement. New test: `test_vf_method_default`.
+- **Removed: unused ray-tracing code of the illumination module:** the SIMD ray-batch path of
+  `IlluminationModel` (8- and 16-wide packet tracing, the batch queue that fed it, the AVX-512
+  check and its diagnostic print, and a single-ray wrapper), which nothing called, and unused
+  accessors and helpers of `IlluminationModel`, its `Ray` structure and `occultation.h`. Results
+  are unchanged.
 - **New: eclipses by the primary resolved between output times (`illumination.resolve_occultations`,
   default off; CPU SIMD-batch solver).** An ephemeris-only pass flags the intervals, in the
   spin-up and the output window, in which the primary covers part of the Sun for any face. Inside
@@ -174,6 +183,16 @@
   cold, at any cadence. Unchanged with the key off; corrected inside eclipses with
   `resolve_occultations: true`. Terrain sunrise frames have the same inference and are not
   corrected. See [KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
+
+- **Removed: unused functions in the radiation module:** the source files `face_selection.cpp`
+  and `face_selection.h` (horizon angles, permanently shadowed faces and depression faces; no
+  file includes the header), the `getLeaves` methods of the H-matrix quadtree and octree, four
+  `ViewFactorCalculator` methods (`computePair`, `computeSkyViewFactor`,
+  `computeWithPrecomputed`, `computeFaceArea`), `ViewFactorMatrix::getRowNNZ`, and accessors
+  that nothing calls (`buildThreads` and `isMemoryMapped` of `HMatrixViewFactor`,
+  `clearSolarSourceAlbedo` and `hasSolarSourceAlbedo` of `RadiositySolver`,
+  `FaceSelector::classifyGeometric`, `RadiationExchangeManager::getClassification`). Results are
+  unchanged.
 
 - **Fixed: faces in eclipse lost their direct sunlight under the chord and reference solar-disk
   schemes (PTM-1053).** With `illumination.solar_disk_scheme: chord` or `reference`, a face whose
@@ -226,6 +245,10 @@
   `docs/thermal-model.md` §6.5. New tests: `test_gpu_column_compensation` (the kernel source on
   the CPU in three precisions, in CI) and `test_gpu_pool_cpu_equivalence` (the multi-device
   thermal pool on the OpenCL CPU device).
+- **Removed: unused GPU helpers:** `OpenCLContext::buildProgram` and `buildProgramFromFile`
+  (every kernel build calls the OpenCL C API directly), `printOpenCLInfo`,
+  `BVHGPUPool::getAggregatedStats` with `IlluminationModel::getGPURayTracerStats`, its only
+  caller, and `IlluminationModel::uploadMeshToGPU`, which did nothing. Results are unchanged.
 - **GPU: the engine never zeroes an OpenCL buffer with a fill call, and checks its zeroing at
   initialization.** On the AMD Radeon PRO W6800X under Apple OpenCL 1.2, `clEnqueueFillBuffer`
   reports success and leaves garbage in the buffer. A development version of the compensated
@@ -272,6 +295,11 @@
   its `provenance.txt` records. `scripts/earth_phase_figure.py` draws the comparison with the
   measurements (`docs/figures/earth_phase_function.png`).
 
+- **Removed: the unused memory-mapped illumination cache:** `src/cpp/fileio/memory_mapped_io.cpp`
+  and `memory_mapped_io.h` (memory-mapped files and a chunked illumination cache file that no
+  program called). The `fileio` library is now header only (`frame_naming.h`). Results are
+  unchanged.
+
 - **`test_bowl_crater`: the GPU-against-CPU radiosity checks are opt-in.** On a GPU build they
   dispatch OpenCL work, and they ran whenever a device existed, including in checks meant to use
   the CPU only. They now run only with `PTM_TEST_GPU=1`; then a host with no usable OpenCL device
@@ -279,6 +307,14 @@
   Without the variable the checks are reported as skipped on every case (`12 of 12 verdicts
   passed (4 skipped)`), and the first line of the output says whether the GPU arm is on,
   skipped or not built. An unparseable value is a usage error (exit 2). CI checks all three.
+
+- **Removed: unused functions in the map, mesh and orbit code:** in the maps module, the
+  single-location albedo lookup and five accessors of `AlbedoManager`, the CFITSIO error-text
+  helper of `FITSReader`, and ten functions in `spatial_map.cpp` (two data accessors, offset
+  and scale, triangle averaging, two point-in-triangle tests, a triangle hash and a coordinate
+  check); `MeshUtils::getBodyRadius`; and in the orbit code the spin-pole and mean-radius
+  accessors and four `KeplerianPropagator` methods (true anomaly, orbital radius, heliocentric
+  distance, period). Results are unchanged.
 
 - **Ice stability from the retention of ice over an age (new default):** with
   `thermal.compute_ice_stability`, `statistics/ice_depth.bin` is now the depth of the ice table
@@ -321,6 +357,12 @@
   generic body until `grain_density_kgm3` is set; `ice_retention.txt` records the body and where
   the grain density came from. The flux criterion is unchanged on every body.
 
+- **Removed: unused functions of the exosphere module:** `ExosphereModel::solveSteadyState`,
+  `calculateMassBalance`, `calculateLatitudinalDistribution`, `exportTransportMatrix` and
+  `exportStatistics`, `PTMExosphereIntegration::exportTransportMatrix`,
+  `SphericalSpatialIndex::queryNeighbors`, `needsRefresh` and `hasNoniceMap` had no caller and
+  are deleted. Nothing the exosphere programs compute or write changes.
+
 - **Ice stable at the surface, and the threshold in physical units:** ice is now stable at the
   surface where the time-mean sublimation of exposed ice is at most the threshold
   (μ⟨E(0)⟩ ≤ J<sub>0</sub>). Until now a face was filed at the surface only when its surface
@@ -340,6 +382,17 @@
   `test_ice_stability_criterion` (closed-form checks of the criterion) and
   `scripts/test_ice_stability_engine.py` (production defaults, every face against the
   criterion, and a chunked run at a non-default threshold); both run in CI.
+- **Removed: the unused copy of the albedo-file reader in `albedo_map_generator`:** the tool
+  carried its own `importAlbedoMapFromFile`, identical to the engine's and never called by the
+  tool. The engine's reader is unchanged.
+
+- **Removed: unused functions of the viewshed, camera and tool modules:** five
+  `ViewshedAnalyzer` functions (`analyzeRegionVisibility`, `getFacesInRegion`, `getFacesFromMask`,
+  `batchRaycastWithDistance`, `cartesianToLatLon`), `printViewshedSummary` in
+  `dark_horse_viewshed`, `PhotometricModel::reflectedIF`, `fixOutOfRangeElevations` in
+  `dem_mesh_generator`, two projection helpers in `dtm_to_ply_delaunay`, and the read-back and
+  reset functions of the thermal-solver disclosure had no caller and are deleted. Nothing any
+  program computes or writes changes.
 
 - **Ice depth from the radiation-coupled temperatures:** with radiation exchange on, the
   ice-stability depth (`statistics/ice_depth.bin`) was computed from the whole-mesh solve made
@@ -355,6 +408,16 @@
   `scripts/test_ice_depth_coupled_radiation.py` tests this and runs in CI. The default
   `flux_threshold_kgm2s` of 3e-14 kg m-2 s-1 is now described as about 1 m of ice per billion
   years (it was described as 1 mm); the value is unchanged.
+- **Removed: duplicated PLY readers in four view-factor tools:** `illum_check`,
+  `vf_examine_pairs`, `vf_hemisphere_mc` and `vf_mc_flux` each had a copy of one of two binary
+  PLY readers. One copy of each now lives in `src/cpp/radiation/vf_tool_ply_reader.h`, which the
+  four tools include. The readers are unchanged, including their known limits.
+
+- **Removed: unused Python functions:** `HorizonsClient._fetch_raw`, a helper of the ice-depth
+  pipeline tests, a helper of `scripts/test_ice_stability_engine.py`, an equirectangular
+  projection helper in `ptm_geotiff.py`, the five glyph and XML helpers of
+  `viewshed_pv_animator.py` (with the three imports only they used), and `parse_pvd` and
+  `ensure_field` in `vtk_visualizer.py`. Nothing in the repository called them.
 
 - **No false "encountered in matmul" warnings from `ptm observe` on Apple silicon:** on Apple
   M-series processors the BLAS library behind NumPy's `@` can leave the divide-by-zero, overflow
@@ -383,6 +446,12 @@
   also report macros the renderer is known to break, from the list `tools/github_math_macros.txt`
   measured on a GitHub page, and warn about macros not yet seen working there.
   `scripts/test_check_github_math.py` tests both and runs in CI.
+
+- **Removed: a duplicate of the total-memory query of the view-factor builders:**
+  `view_factor.cpp` and `hmatrix_view_factor.cpp` each defined the same `getTotalMemory`. It is
+  now defined once, in the internal header `src/cpp/radiation/host_total_memory.h` that both
+  include. Results are unchanged.
+
 - **DEM tools build with GDAL 3.13:** GDAL 3.13 (current Homebrew) returns a constant string list
   from `GetMetadata()`, and `dtm_to_ply_delaunay`, `dem_mesh_generator` and `test_dem_elevation`
   stopped compiling ("cannot initialize a variable of type 'char **' with an rvalue of type
@@ -391,6 +460,10 @@
   GDAL 3.13 also reads the scale and offset of a JPEG 2000 DEM from its PDS label, so
   `test_dem_elevation_rule.py` still checks those heights but reports the label-fallback case as
   skipped instead of failing.
+- **Removed: duplicate helpers of the exosphere test programs:** `make_icosphere` (seven
+  identical copies), `readPLYMesh` (two) and `calculateFaceGeometry` (three) now live once in
+  `src/cpp/exosphere/test_util.h`. The tests compile to the same code and print the same
+  results.
 - **Tutorial 5, radiation exchange on:** `examples/lunar_ice_degerlache_coupled.yaml` sets
   `radiation.max_neighbors: 100000` and saves its view factors under a new name. With the
   default limit of 500 partners per face, two thirds of the faces of this mesh lost their most
@@ -398,6 +471,10 @@
   average 12 K too cold at their maximum. The carbon dioxide cold traps (54 K) go from 0.02% to
   0.01% of the area and the water cold traps (110 K) from 1.94% to 1.90%. The limit is described
   in KNOWN_LIMITATIONS.md (item 14) and radiation-exchange.md §4.4. The engine default is unchanged.
+- **Removed: the second copy of the heat-capacity polynomial `cpAtT`:**
+  `lunar_property_map_generator` now uses the thermal module's `cpAtT`, which moved unchanged from
+  `thermal_property_map.cpp` to `planetary_properties.h`, a header the tool already includes. The
+  two copies were identical, and the tool's output is unchanged.
 
 ## v1.2.0 (2026-11-13): observing a simulated body, DEM heights, and the tutorials
 

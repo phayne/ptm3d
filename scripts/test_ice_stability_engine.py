@@ -498,11 +498,6 @@ def inherited(cls_a, cls_b, sum_a, n_a, sum_b, n_b, nl, nf, rel=1e-6):
     return unexplained, sum(differs)
 
 
-def read_vec(path):
-    """Same as ``read_bin``."""
-    return read_bin(path)
-
-
 def provenance(rundir, key):
     """Value of ``key`` in the run's provenance.txt (``key=value`` lines), or "" if absent."""
     for ln in (Path(rundir) / "provenance.txt").read_text().splitlines():

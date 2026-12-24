@@ -83,9 +83,6 @@ public:
     bool readWCS(void* fptr, FITSHeader& header);
     /// Read width * height pixels as doubles, undefined pixels set to header.missing_value.
     bool readImageData(void* fptr, std::vector<double>& data, const FITSHeader& header);
-    
-    /// CFITSIO text for a status code, empty for 0.
-    static std::string formatFitsError(int status);
 
 private:
     std::string last_error_;

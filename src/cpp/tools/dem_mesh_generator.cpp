@@ -58,12 +58,6 @@ void printProgressBar(size_t current, size_t total, int barWidth = 50) {
     std::cout << "] " << int(progress * 100.0) << "% (" << current << "/" << total << ")" << std::flush;
 }
 
-// Defined after main()
-void fixOutOfRangeElevations(
-    std::vector<double>& vertex_elevations,
-    const std::shared_ptr<Mesh>& mesh,
-    double default_elevation = DEFAULT_ELEVATION);
-
 /**
  * @brief Check that map bounds look like degrees.
  * @param lon_min, lon_max Longitude bounds [deg]
@@ -693,90 +687,4 @@ int main(int argc, char** argv) {
               << min_resolution << " to " << max_resolution << std::endl;
     
     return 0;
-}
-
-/**
- * @brief Replace values outside the accepted range by the mean of the 5 nearest valid vertices.
- *
- * Distances are straight-line distances between vertex positions. A vertex with
- * no valid vertex anywhere gets default_elevation. Not called by main().
- * @param vertex_elevations Values per vertex, changed in place
- * @param mesh              Mesh whose vertices give the distances
- * @param default_elevation Value used when no valid vertex exists
- */
-void fixOutOfRangeElevations(
-    std::vector<double>& vertex_elevations,
-    const std::shared_ptr<Mesh>& mesh,
-    double default_elevation) {
-    
-    const size_t num_vertices = vertex_elevations.size();
-    if (num_vertices == 0) return;
-    
-    std::vector<size_t> problematic_vertices;
-    for (size_t v = 0; v < num_vertices; v++) {
-        if (vertex_elevations[v] < MIN_REASONABLE_ELEVATION || 
-            vertex_elevations[v] > MAX_REASONABLE_ELEVATION) {
-            problematic_vertices.push_back(v);
-        }
-    }
-    
-    if (problematic_vertices.empty()) {
-        std::cout << "No unreasonable elevation values found." << std::endl;
-        return;
-    }
-    
-    std::cout << "Found " << problematic_vertices.size() << " vertices with unreasonable elevation values ("
-              << (100.0 * problematic_vertices.size() / num_vertices) << "%)." << std::endl;
-    
-    int fixed_count = 0;
-    
-    #pragma omp parallel for reduction(+:fixed_count)
-    for (size_t i = 0; i < problematic_vertices.size(); i++) {
-        size_t v = problematic_vertices[i];
-        
-        std::vector<std::pair<size_t, double>> valid_neighbors; // (vertex index, distance)
-        
-        for (size_t other_v = 0; other_v < num_vertices; other_v++) {
-            if (other_v == v || 
-                vertex_elevations[other_v] < MIN_REASONABLE_ELEVATION || 
-                vertex_elevations[other_v] > MAX_REASONABLE_ELEVATION) {
-                continue;
-            }
-            
-            double dx = mesh->vertices[v][0] - mesh->vertices[other_v][0];
-            double dy = mesh->vertices[v][1] - mesh->vertices[other_v][1];
-            double dz = mesh->vertices[v][2] - mesh->vertices[other_v][2];
-            double distance = std::sqrt(dx*dx + dy*dy + dz*dz);
-            
-            valid_neighbors.push_back({other_v, distance});
-        }
-        
-        std::sort(valid_neighbors.begin(), valid_neighbors.end(),
-                 [](const auto& a, const auto& b) { return a.second < b.second; });
-        
-        const int K = 5;
-        double sum_elevation = 0.0;
-        int count = 0;
-        
-        for (size_t j = 0; j < valid_neighbors.size() && j < K; j++) {
-            sum_elevation += vertex_elevations[valid_neighbors[j].first];
-            count++;
-        }
-        
-        if (count > 0) {
-            vertex_elevations[v] = sum_elevation / count;
-            fixed_count++;
-        } else {
-            vertex_elevations[v] = default_elevation;
-            fixed_count++;
-        }
-    }
-    
-    std::cout << "Fixed " << fixed_count << " vertices with unreasonable elevation values ("
-              << (100.0 * fixed_count / problematic_vertices.size()) << "% of problematic vertices)." << std::endl;
-    
-    int remaining_bad = problematic_vertices.size() - fixed_count;
-    if (remaining_bad > 0) {
-        std::cout << "Warning: " << remaining_bad << " vertices could not be fixed and were set to default elevation." << std::endl;
-    }
 }

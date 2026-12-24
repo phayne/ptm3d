@@ -140,16 +140,6 @@ const char* rethermalPathId(RethermalPath p);
  */
 const char* thermalSolverCaveats(ThermalSolverPath p, bool simd_batch_requested);
 
-// Recorded values, for the provenance writer and for checks by callers
-/// First whole-mesh solver path disclosed (Unset if none).
-ThermalSolverPath   recordedThermalSolverPath();
-/// Reason recorded with it.
-ThermalSolverReason recordedThermalSolverReason();
-/// Detail line recorded with it, with the detail of any later path appended.
-std::string         recordedThermalSolverDetail();
-/// First re-thermal path disclosed (NotRun if none).
-RethermalPath       recordedRethermalPath();
-
 /**
  * @brief Append the thermal-solver record to <output_dir>/provenance.txt.
  *
@@ -163,9 +153,6 @@ RethermalPath       recordedRethermalPath();
  * @return False, with a warning, if the file cannot be appended to or closed.
  */
 bool appendThermalSolverProvenance(const std::string& output_dir);
-
-/// Clear the record, for tests that exercise more than one path in one process.
-void resetThermalSolverDisclosureForTest();
 
 }  // namespace ptm
 

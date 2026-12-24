@@ -237,12 +237,4 @@ bool FITSReader::readImageData(void* fptr_void, std::vector<double>& data, const
     return true;
 }
 
-std::string FITSReader::formatFitsError(int status) {
-    if (status == 0) return "";
-    
-    char error_text[32];
-    fits_get_errstatus(status, error_text);
-    return std::string(error_text);
-}
-
 } // namespace ptm

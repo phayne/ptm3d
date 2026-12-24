@@ -86,8 +86,6 @@ public:
 
     /// Body radius for generated icospheres [km]. 0 selects constants::BODY_RADIUS.
     void setBodyRadius(double radius_km);
-    /// Body radius set by setBodyRadius() [km], 0 if none was set.
-    double getBodyRadius() const { return body_radius_km_; }
 
     /**
      * @brief Build a triaxial ellipsoid mesh from an icosphere.

@@ -3,6 +3,7 @@
  * @brief Sparse view-factor matrix: CSR storage, .vf file format, and the builder.
  */
 #include "view_factor.h"
+#include "host_total_memory.h"
 #include "../thermal/thermal_model.h"  // ProgressBar
 
 #include <embree4/rtcore.h>
@@ -56,26 +57,6 @@ static size_t getAvailableMemory() {
     return 0;
 #else
     return 0;  // Unknown platform
-#endif
-}
-
-/// Total host memory [bytes], 0 if it cannot be read.
-static size_t getTotalMemory() {
-#ifdef __APPLE__
-    int64_t memsize;
-    size_t len = sizeof(memsize);
-    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
-        return static_cast<size_t>(memsize);
-    }
-    return 0;
-#elif defined(__linux__)
-    struct sysinfo info;
-    if (sysinfo(&info) == 0) {
-        return info.totalram * info.mem_unit;
-    }
-    return 0;
-#else
-    return 0;
 #endif
 }
 
@@ -483,11 +464,6 @@ void ViewFactorMatrix::getRow(int row, std::vector<int>& cols, std::vector<doubl
     }
 }
 
-int ViewFactorMatrix::getRowNNZ(int row) const {
-    if (row < 0 || row >= static_cast<int>(n_rows_)) return 0;
-    return static_cast<int>(row_ptrs_[row + 1] - row_ptrs_[row]);
-}
-
 void ViewFactorMatrix::matvec(const std::vector<double>& x, std::vector<double>& y) const {
     y.assign(n_rows_, 0.0);
 
@@ -790,19 +766,6 @@ void ViewFactorCalculator::precomputeFaceData() {
                       << " MB" << std::endl;
         }
     }
-}
-
-double ViewFactorCalculator::computeFaceArea(int face_idx) {
-    if (face_data_computed_) {
-        return face_areas_[face_idx];
-    }
-    const auto& face = mesh_->faces[face_idx];
-    const auto& v0 = mesh_->vertices[face[0]];
-    const auto& v1 = mesh_->vertices[face[1]];
-    const auto& v2 = mesh_->vertices[face[2]];
-    auto e1 = subtract(v1, v0);
-    auto e2 = subtract(v2, v0);
-    return length(cross(e1, e2)) / 2.0;
 }
 
 ViewFactorMatrix ViewFactorCalculator::computeAll() {
@@ -1183,30 +1146,6 @@ ViewFactorMatrix ViewFactorCalculator::computeSubset(const std::vector<int>& fac
     return F;
 }
 
-double ViewFactorCalculator::computePair(int face_i, int face_j) {
-    return computeAdaptive(face_i, face_j);
-}
-
-double ViewFactorCalculator::computeSkyViewFactor(int face_idx) {
-    // Faces beyond search_radius_factor sqrt(mean area) are not counted, so
-    // for a distant horizon this overstates the sky view factor
-    double terrain_sum = 0.0;
-
-    double avg_area = 0.0;
-    for (double a : face_areas_) avg_area += a;
-    avg_area /= face_areas_.size();
-    double search_radius = config_.search_radius_factor * std::sqrt(avg_area);
-
-    auto neighbors = findNeighbors(face_idx, search_radius);
-
-    for (int j : neighbors) {
-        if (j == face_idx) continue;
-        terrain_sum += computeAdaptive(face_idx, j);
-    }
-
-    return std::max(0.0, 1.0 - terrain_sum);
-}
-
 double ViewFactorCalculator::computeCentroid(int face_i, int face_j) {
     // Far pair, centroid formula F_ij = A_j cos_i cos_j / (pi r^2), with r the
     // distance between face centers and normals pointing outward
@@ -1314,33 +1253,6 @@ double ViewFactorCalculator::computeAdaptive(int face_i, int face_j) {
         return computeSubdivision(face_i, face_j, config_.nearfield_quadrature_order);
     }
     return computeCentroid(face_i, face_j);
-}
-
-double ViewFactorCalculator::computeWithPrecomputed(int face_i, int face_j,
-                                                     const PrecomputedGeometry& geom) {
-    // Far pairs reuse the distance and cosines from partner selection. Near
-    // pairs need the sample points, so they go to computeSubdivision().
-    if (isNearFieldPair(geom.r, face_areas_[face_i], face_areas_[face_j],
-                        config_.nearfield_window_factor)) {
-        return computeSubdivision(face_i, face_j, config_.nearfield_quadrature_order);
-    }
-
-    // Centroid formula, as in computeCentroid()
-    double cos_i = geom.dot_ni_rhat;
-    double cos_j = -geom.dot_nj_rhat;
-
-    if (cos_i < kGrazingCosCut || cos_j < kGrazingCosCut) {
-        return 0.0;
-    }
-
-    if (!isVisible(std::min(face_i, face_j), std::max(face_i, face_j))) {
-        return 0.0;
-    }
-
-    double A_j = face_areas_[face_j];
-    double F_ij = (A_j / M_PI) * (cos_i * cos_j) / geom.r2;
-
-    return std::max(0.0, F_ij);
 }
 
 std::vector<std::pair<int, double>> ViewFactorCalculator::computeViewFactorsBatched(

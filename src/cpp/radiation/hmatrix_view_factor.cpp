@@ -9,6 +9,7 @@
  * and thread limits in build() bound the working set on large meshes.
  */
 #include "hmatrix_view_factor.h"
+#include "host_total_memory.h"
 
 #include <embree4/rtcore.h>
 #include <embree4/rtcore_ray.h>
@@ -73,29 +74,6 @@ static size_t getAvailableMemory() {
     struct sysinfo info;
     if (sysinfo(&info) == 0) {
         return info.freeram * info.mem_unit;
-    }
-    return 0;
-#else
-    return 0;
-#endif
-}
-
-/**
- * @brief Physical memory of the machine [bytes].
- * @return Total memory [bytes], or 0 if it cannot be determined.
- */
-static size_t getTotalMemory() {
-#ifdef __APPLE__
-    int64_t memsize;
-    size_t len = sizeof(memsize);
-    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
-        return static_cast<size_t>(memsize);
-    }
-    return 0;
-#elif defined(__linux__)
-    struct sysinfo info;
-    if (sysinfo(&info) == 0) {
-        return info.totalram * info.mem_unit;
     }
     return 0;
 #else
@@ -370,21 +348,6 @@ void QuadtreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
     }
 }
 
-void QuadtreeNode::getLeaves(std::vector<QuadtreeNode*>& leaves) {
-    if (is_leaf) {
-        if (!face_indices.empty()) {
-            leaves.push_back(this);
-        }
-        return;
-    }
-
-    for (int q = 0; q < 4; ++q) {
-        if (children[q]) {
-            children[q]->getLeaves(leaves);
-        }
-    }
-}
-
 void QuadtreeNode::getNodesAtDepth(int target_depth, std::vector<QuadtreeNode*>& nodes) {
     if (depth == target_depth || is_leaf) {
         if (!face_indices.empty()) {
@@ -469,21 +432,6 @@ void OctreeNode::build(const std::vector<std::array<double, 3>>& face_centers,
             children[o] = std::make_unique<OctreeNode>();
             children[o]->build(face_centers, child_indices[o],
                                max_depth, min_size, current_depth + 1);
-        }
-    }
-}
-
-void OctreeNode::getLeaves(std::vector<OctreeNode*>& leaves) {
-    if (is_leaf) {
-        if (!face_indices.empty()) {
-            leaves.push_back(this);
-        }
-        return;
-    }
-
-    for (int o = 0; o < 8; ++o) {
-        if (children[o]) {
-            children[o]->getLeaves(leaves);
         }
     }
 }

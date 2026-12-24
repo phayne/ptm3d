@@ -29,31 +29,11 @@
 #include <cstring>
 #include <algorithm>
 #include <embree4/rtcore.h>
+#include "vf_tool_ply_reader.h"
 
 using V3 = std::array<double,3>;
 static double dot(const V3&a,const V3&b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 static V3 nrm(const V3&a){double L=std::sqrt(dot(a,a));return L>0?V3{{a[0]/L,a[1]/L,a[2]/L}}:a;}
-// Size in bytes of a PLY scalar type (4 for any type not listed)
-static int psz(const std::string&t){ if(t=="double"||t=="float64")return 8; if(t=="char"||t=="uchar"||t=="int8"||t=="uint8")return 1; if(t=="short"||t=="ushort")return 2; return 4; }
-// Read vertices, optional vertex normals and faces from a binary
-// little-endian PLY. Only the first three indices of each face are kept.
-static bool readPLY(const std::string&p,std::vector<V3>&V,std::vector<std::array<int,3>>&F,std::vector<V3>&N){
-    std::ifstream f(p,std::ios::binary); if(!f)return false; std::string ln; size_t nv=0,nf=0; bool iv=false;
-    std::vector<std::pair<std::string,std::string>> vp;
-    while(std::getline(f,ln)){ if(!ln.empty()&&ln.back()=='\r')ln.pop_back(); std::istringstream is(ln); std::string t; is>>t;
-        if(t=="element"){std::string w;size_t n;is>>w>>n; if(w=="vertex"){nv=n;iv=true;}else iv=false; if(w=="face")nf=n;}
-        else if(t=="property"){if(iv){std::string a,b;is>>a>>b;vp.push_back({a,b});}} else if(t=="end_header")break; }
-    if(!nv||!nf)return false; int o[3]={-1,-1,-1},no[3]={-1,-1,-1}; std::string ty[3],nty[3]; int st=0;
-    for(auto&q:vp){ if(q.second=="x"){o[0]=st;ty[0]=q.first;}else if(q.second=="y"){o[1]=st;ty[1]=q.first;}
-        else if(q.second=="z"){o[2]=st;ty[2]=q.first;}else if(q.second=="nx"){no[0]=st;nty[0]=q.first;}
-        else if(q.second=="ny"){no[1]=st;nty[1]=q.first;}else if(q.second=="nz"){no[2]=st;nty[2]=q.first;} st+=psz(q.first); }
-    bool hv=no[0]>=0; V.resize(nv);N.assign(nv,{{0,0,0}}); std::vector<char> r(st);
-    auto rd=[&](int off,const std::string&t){ if(t=="double"||t=="float64"){double d;std::memcpy(&d,r.data()+off,8);return d;} float fl;std::memcpy(&fl,r.data()+off,4);return (double)fl; };
-    for(size_t i=0;i<nv;++i){f.read(r.data(),st); for(int k=0;k<3;++k)V[i][k]=rd(o[k],ty[k]); if(hv)for(int k=0;k<3;++k)N[i][k]=rd(no[k],nty[k]); }
-    F.resize(nf); for(size_t i=0;i<nf;++i){unsigned char c;f.read((char*)&c,1);std::vector<int> id(c);f.read((char*)id.data(),c*4);F[i]={id[0],id[1],id[2]};}
-    return true;
-}
-
 int main(int argc,char**argv){
     if(argc<5){std::cerr<<"usage: illum_check <mesh.ply> <sx> <sy> <sz> [lift_m=2] [graze_cos=0.07]\n";return 2;}
     V3 sun=nrm({{std::atof(argv[2]),std::atof(argv[3]),std::atof(argv[4])}});

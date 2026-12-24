@@ -434,66 +434,6 @@ public:
         return true;
     }
 
-    /**
-     * @brief Compile an OpenCL program for this context's device.
-     *
-     * @param source  OpenCL C source text
-     * @param options Compiler options
-     * @return The built program.
-     * @throws std::runtime_error with the build log if compilation fails
-     */
-    cl_program buildProgram(const std::string& source,
-                           const std::string& options = "") {
-        if (!initialized_) {
-            throw std::runtime_error("OpenCL context not initialized");
-        }
-
-        const char* src = source.c_str();
-        size_t len = source.size();
-
-        cl_int err;
-        cl_program program = clCreateProgramWithSource(context_, 1, &src, &len, &err);
-        CL_CHECK(err);
-
-        err = clBuildProgram(program, 1, &device_, options.c_str(), nullptr, nullptr);
-        if (err != CL_SUCCESS) {
-            // Get build log
-            size_t log_size;
-            clGetProgramBuildInfo(program, device_, CL_PROGRAM_BUILD_LOG,
-                                 0, nullptr, &log_size);
-            std::vector<char> log(log_size);
-            clGetProgramBuildInfo(program, device_, CL_PROGRAM_BUILD_LOG,
-                                 log_size, log.data(), nullptr);
-
-            std::ostringstream oss;
-            oss << "OpenCL program build failed:\n" << log.data();
-            clReleaseProgram(program);
-            throw std::runtime_error(oss.str());
-        }
-
-        return program;
-    }
-
-    /**
-     * @brief Read a kernel source file and compile it with buildProgram().
-     *
-     * @param filename Kernel source file
-     * @param options  Compiler options
-     * @return The built program.
-     * @throws std::runtime_error if the file cannot be opened or the build fails
-     */
-    cl_program buildProgramFromFile(const std::string& filename,
-                                    const std::string& options = "") {
-        std::ifstream file(filename);
-        if (!file.is_open()) {
-            throw std::runtime_error("Cannot open kernel file: " + filename);
-        }
-
-        std::stringstream buffer;
-        buffer << file.rdbuf();
-        return buildProgram(buffer.str(), options);
-    }
-
     // Accessors
     cl_context context() const { return context_; }
     cl_command_queue queue() const { return queue_; }

@@ -71,9 +71,6 @@ public:
     /// Always H_PARAMETER: the stored values are H whatever the input.
     Mode mode() const { return Mode::H_PARAMETER; }
 
-    /// Quantity in the input file.
-    Mode source_mode() const { return source_mode_; }
-
     /// Path of the input file.
     const std::string& source_path() const { return source_path_; }
 
