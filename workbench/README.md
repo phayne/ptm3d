@@ -38,8 +38,15 @@ and nothing from the network. There is no build step.
 - **Runs**: every folder under the root. Folders that open through
   `ptm.runs.open` are runs, with their facet count, steps, per-step fields
   and output times. Folders that look like runs but do not open are listed
-  with the reason. Other folders are listed too.
+  with the reason. Other folders are listed too. The Completion column says
+  whether the engine recorded that it finished the run (`run_complete.txt`):
+  complete, no record (the run predates the record or did not finish),
+  NOT complete, an interrupted write, or recorded in some chunks only.
 - **Run**: the mesh in 3-D with each facet colored by the field at one step.
+  The run record above the view states the completion record once and, for
+  a run not recorded as complete, what the checks for older runs found
+  (heuristics for the values older engines wrote where they computed no
+  temperature).
   Drag to rotate, right-drag or shift-drag to pan, scroll to zoom. The step
   slider, the arrow keys and Play change the step. A new step replaces the
   facet values on the GPU and leaves the mesh in place. Colormap and limits

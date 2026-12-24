@@ -124,6 +124,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Parse arguments, start the server and serve until interrupted."""
     args = _parser().parse_args(argv)
     _import_ptm()
+    import warnings
+    from ptm.completion import CompletionWarning
+    # Each run's completion state and the checks for older runs are stated
+    # once on its page (Library.record), not as warnings in this log
+    warnings.filterwarnings("ignore", category=CompletionWarning)
     from .diagnostics import SessionLog
     from .library import Library
     from .server import WorkbenchServer
