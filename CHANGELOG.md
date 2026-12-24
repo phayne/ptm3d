@@ -233,6 +233,12 @@
   generic body until `grain_density_kgm3` is set; `ice_retention.txt` records the body and where
   the grain density came from. The flux criterion is unchanged on every body.
 
+- **Removed: unused functions of the exosphere module:** `ExosphereModel::solveSteadyState`,
+  `calculateMassBalance`, `calculateLatitudinalDistribution`, `exportTransportMatrix` and
+  `exportStatistics`, `PTMExosphereIntegration::exportTransportMatrix`,
+  `SphericalSpatialIndex::queryNeighbors`, `needsRefresh` and `hasNoniceMap` had no caller and
+  are deleted. Nothing the exosphere programs compute or write changes.
+
 - **Ice stable at the surface, and the threshold in physical units:** ice is now stable at the
   surface where the time-mean sublimation of exposed ice is at most the threshold
   (μ⟨E(0)⟩ ≤ J<sub>0</sub>). Until now a face was filed at the surface only when its surface

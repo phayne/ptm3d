@@ -1036,30 +1036,14 @@ public:
     /// evolveTimeStep() n_steps times, with a progress line every 10 steps.
     void evolveMultipleSteps(double dt, int n_steps);
 
-    /// Iterate f <- M^T f from f = emission_flux until the relative change is
-    /// below tolerance, then set net_flux = f - emission_flux. Not called in the tree.
-    void solveSteadyState(int max_iterations = 1000, double tolerance = 1e-6);
     /// Solve (I - dt M^T) m_new = m + dt E A with BiCGSTAB, then set
     /// net_flux = (m_new - m) / (dt A) and accumulated_mass = m_new. Not called in the tree.
     void solveMatrixEquation(double dt);
     /// Calls solveMatrixEquation(). Not called in the tree.
     void solveImplicitEuler(double dt);
 
-    /// Print the current global emission, deposition and escape rates [kg s^-1],
-    /// the total ice mass [kg] and |E - D - X|.
-    void calculateMassBalance();
-    /// Ice mass [kg] in n_bins equal latitude bins from -90 to 90 deg.
-    /// lat_bins receives the bin centers [deg].
-    void calculateLatitudinalDistribution(std::vector<double>& lat_bins,
-                                         std::vector<double>& mass_bins,
-                                         int n_bins = 18);
-
     /// Write the per-face state as comma-separated text, one face per line.
     void exportState(const std::string& filename) const;
-    /// Write the transport matrix entries above 1e-12 as (row, column, value) text.
-    void exportTransportMatrix(const std::string& filename) const;
-    /// Write the running totals and the polar, mid-latitude and equatorial ice mass.
-    void exportStatistics(const std::string& filename) const;
 
     const ExosphereState& getState() const { return *state_; }
     ExosphereState& getMutableState() { return *state_; }

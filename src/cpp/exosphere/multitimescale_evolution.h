@@ -1272,35 +1272,6 @@ struct DiurnalAverages {
             avg_net_flux[i] = avg_deposition_flux[i] - avg_sublimation_flux[i] - avg_sputtering_flux[i];
         }
     }
-
-    /// True if the cache is invalid, if the emission-weighted mean change of the
-    /// availability since cache time exceeds threshold, or if more than 5% of facets
-    /// changed by more than 0.01. With the emission weighting a facet that carries 0.1%
-    /// of the emission can deplete without a refresh. No caller in the program.
-    bool needsRefresh(const std::vector<double>& ice_availability,
-                      const std::vector<double>& face_areas,
-                      double threshold) const {
-        if (!cache_valid) return true;
-
-        double weighted_change = 0.0;
-        double total_weight = 0.0;
-        int faces_changed = 0;
-
-        for (size_t i = 0; i < ice_availability.size(); ++i) {
-            double delta = std::abs(ice_availability[i] - cached_ice_availability[i]);
-            // Weight by the pure-ice emission, flux times area
-            double weight = (base_sublimation_flux[i] + base_sputtering_flux[i]) * face_areas[i];
-            weighted_change += delta * weight;
-            total_weight += weight;
-            if (delta > 0.01) faces_changed++;
-        }
-
-        double mean_change = (total_weight > 1e-30) ? weighted_change / total_weight : 0.0;
-
-        // Refresh on the weighted mean change, or when more than 5% of facets changed
-        return (mean_change > threshold) ||
-               (faces_changed > static_cast<int>(0.05 * ice_availability.size()));
-    }
 };
 
 /// Per-step and cumulative diagnostics of the multi-timescale evolution.

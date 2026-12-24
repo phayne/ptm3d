@@ -219,52 +219,16 @@ public:
     }
 
     /**
-     * @brief Facets whose centers lie within angular distance theta_max of facet face_i.
+     * @brief Facets whose centers lie within angular distance acos(cos_theta_max) of facet face_i.
      *
-     * Complete only for theta_max up to the max_query_radius given to build(). The
-     * test cos(theta) >= cos(theta_max) is made in float32.
+     * Complete only for angles up to the max_query_radius given to build(). The
+     * test cos(theta) >= cos_theta_max is made in float32.
      *
-     * @param face_i     Query facet, excluded from the results
-     * @param theta_max  Angular radius [rad]
-     * @param results    Cleared, then filled with (facet index, cos(theta)) pairs.
-     *                   Empty if face_i is out of range or the index is empty.
+     * @param face_i         Query facet, excluded from the results
+     * @param cos_theta_max  Cosine of the angular radius
+     * @param results        Cleared, then filled with (facet index, cos(theta)) pairs.
+     *                       Empty if face_i is out of range or the index is empty.
      */
-    void queryNeighbors(size_t face_i, double theta_max,
-                       std::vector<std::pair<size_t, float>>& results) const {
-        results.clear();
-        if (face_i >= num_faces_ || cells_.empty()) return;
-
-        const auto& u_i = unit_centers_[face_i];
-        float cos_theta_max = static_cast<float>(std::cos(theta_max));
-
-        // Cell of the query facet
-        int cell_id = getCellIdFromUnitVector(u_i);
-        auto it = cell_id_to_index_.find(cell_id);
-        if (it == cell_id_to_index_.end()) return;
-
-        size_t cell_idx = it->second;
-        const auto& neighbor_cell_ids = cell_neighbors_[cell_idx];
-
-        // Test every facet of the neighbor cells
-        for (int neighbor_id : neighbor_cell_ids) {
-            auto nit = cell_id_to_index_.find(neighbor_id);
-            if (nit == cell_id_to_index_.end()) continue;
-
-            const SphericalCell& neighbor_cell = cells_[nit->second];
-            for (size_t face_j : neighbor_cell.face_indices) {
-                if (face_j == face_i) continue;
-
-                const auto& u_j = unit_centers_[face_j];
-                float cos_theta = u_i[0]*u_j[0] + u_i[1]*u_j[1] + u_i[2]*u_j[2];
-
-                if (cos_theta >= cos_theta_max) {
-                    results.emplace_back(face_j, cos_theta);
-                }
-            }
-        }
-    }
-
-    /// Same as queryNeighbors(), with the threshold given as cos(theta_max).
     void queryNeighborsByCosTheta(size_t face_i, float cos_theta_max,
                                   std::vector<std::pair<size_t, float>>& results) const {
         results.clear();
