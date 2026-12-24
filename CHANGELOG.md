@@ -252,6 +252,9 @@
   `test_ice_stability_criterion` (closed-form checks of the criterion) and
   `scripts/test_ice_stability_engine.py` (production defaults, every face against the
   criterion, and a chunked run at a non-default threshold); both run in CI.
+- **Removed: the unused copy of the albedo-file reader in `albedo_map_generator`:** the tool
+  carried its own `importAlbedoMapFromFile`, identical to the engine's and never called by the
+  tool. The engine's reader is unchanged.
 
 - **Ice depth from the radiation-coupled temperatures:** with radiation exchange on, the
   ice-stability depth (`statistics/ice_depth.bin`) was computed from the whole-mesh solve made
