@@ -142,18 +142,40 @@ for i in range(n_steps):
 os.makedirs(os.path.join(out, "statistics"), exist_ok=True)
 with open(os.path.join(out, "statistics", "temperature_avg.bin"), "wb") as h:
     h.write(struct.pack("<I", len(F)) + struct.pack("<%df" % len(F), *[201.5] * len(F)))
+sha = os.environ.get("PTM_FAKE_SHA", "abc1234")
 with open(os.path.join(out, "provenance.txt"), "w") as h:
-    h.write(f"schema=ptm3d-provenance-1\nengine_binary_md5={md5}\nengine_git_sha=abc1234\n"
+    h.write(f"schema=ptm3d-provenance-1\nengine_binary_md5={md5}\nengine_git_sha={sha}\n"
             f"engine_binary={sys.argv[0]}\nengine_shared_libraries=false\nconfig_copy=none\n")
+# The completion marker, written last, as an engine from 209774d on does.
+# PTM_FAKE_MARKER: write (default), skip, bad (exit_code=1), partial (a
+# *.partial file is left), force (written even by the old engine)
+marker = os.environ.get("PTM_FAKE_MARKER", "write")
+if marker == "partial":
+    open(os.path.join(out, "statistics", "temperature_max.bin.partial"), "wb").write(b"x")
+if marker == "force" or (marker != "skip" and "MARKER_WRITER" in globals()):
+    code = "1" if marker == "bad" else "0"
+    with open(os.path.join(out, "run_complete.txt"), "w") as h:
+        h.write(f"status=complete\nexit_code={code}\nengine={sha}\n")
 print("Simulation complete", flush=True)
 '''
 
+# Holds the text the engine's marker writer writes, as an engine binary from
+# 209774d on does; setup(new_engine=False) leaves it out
+MARKER_WRITER = '''
+MARKER_WRITER = """status=complete
+exit_code=0
+engine="""
+'''
 
-def setup(tmp, mode="good", config_extra="", name="run.yaml"):
-    """Fake engine, configuration ``name`` and environment for one test job."""
+
+def setup(tmp, mode="good", config_extra="", name="run.yaml", new_engine=True):
+    """Fake engine, configuration ``name`` and environment for one test job.
+
+    ``new_engine`` False makes an engine that predates the completion marker."""
     tmp = Path(tmp)
     exe = tmp / "fake_engine"
-    exe.write_text(f"#!{sys.executable}\n" + FAKE_ENGINE)
+    exe.write_text(f"#!{sys.executable}\n" + (MARKER_WRITER if new_engine else "")
+                   + FAKE_ENGINE)
     exe.chmod(0o755)
     config = tmp / name
     config.write_text("simulation:\n  duration_days: 1\nradiation:\n  enabled: false\n"
@@ -163,7 +185,8 @@ def setup(tmp, mode="good", config_extra="", name="run.yaml"):
 
 def submit(tmp, mode="good", name="out", **kwargs):
     """Submit a fake-engine job with test intervals."""
-    exe, config, env = setup(tmp, mode, kwargs.pop("config_extra", ""))
+    exe, config, env = setup(tmp, mode, kwargs.pop("config_extra", ""),
+                             new_engine=kwargs.pop("new_engine", True))
     env.update(kwargs.pop("env", {}))
     return jobs.submit(config, Path(tmp) / name, exe=exe, cwd=tmp, env=env,
                        heartbeat_s=BEAT, **kwargs)
@@ -228,8 +251,12 @@ def test_good_job_is_done_with_its_record(tmp):
     complete = json.loads((job.job_dir / "complete.json").read_text())
     assert complete["exit_code"] == 0 and all(c["passed"] for c in complete["checks"])
     names = [c["name"] for c in complete["checks"]]
-    assert names == ["run opens", "frames", "statistics", "engine identity",
-                     "view-factor route"], names
+    assert names == ["run opens", "completion marker", "frames", "statistics",
+                     "engine identity", "view-factor route"], names
+    marker = complete["checks"][1]
+    assert marker["writes_marker"] is True and "engine abc1234, held by the binary the " \
+        "job launched" in marker["detail"], marker
+    assert "predates" not in status.reason
     rec = job.record
     exe = Path(tmp) / "fake_engine"
     assert rec["argv"][0] == str(exe.resolve()) and rec["argv"][-2] == "--output"
@@ -256,6 +283,84 @@ def test_exit_zero_with_missing_frames_is_never_done(tmp):
     status = wait_for(job, ("DONE", "FAILED"))
     assert status.state == "FAILED" and status.exit_code == 0, status
     assert status.failed_check == "frames" and "temperature 3 of 4" in status.reason, status
+
+
+def test_exit_zero_without_the_marker_is_failed(tmp):
+    job = submit(tmp, env={"PTM_FAKE_MARKER": "skip"})
+    status = wait_for(job, ("DONE", "FAILED"))
+    assert status.state == "FAILED" and status.exit_code == 0, status
+    assert status.failed_check == "completion marker", status
+    assert "engine exited 0 but did not mark the run complete" in status.reason, status
+    assert job.record["engine"]["completion_marker"]["writes_marker"] is True
+
+
+def test_marker_must_record_a_complete_run_by_the_launched_engine(tmp):
+    cases = {"bad": "exit_code=1",
+             "partial": "interrupted write",
+             "sha": "names engine 0badc0ffee, which the binary the job launched does not hold"}
+    for name, fragment in cases.items():
+        env = ({"PTM_FAKE_SHA": "0badc0ffee"} if name == "sha"
+               else {"PTM_FAKE_MARKER": name})
+        job = submit(Path(tmp), env=env, name=name)
+        status = wait_for(job, ("DONE", "FAILED"))
+        assert status.state == "FAILED" and status.failed_check == "completion marker", \
+            (name, status)
+        assert fragment in status.reason, (name, status.reason)
+
+
+def test_older_engine_is_done_and_says_it_predates_the_marker(tmp):
+    job = submit(tmp, new_engine=False)
+    status = wait_for(job, ("DONE", "FAILED"))
+    assert status.state == "DONE", status
+    assert status.reason.endswith("; the engine predates the completion marker"), status
+    check = next(c for c in json.loads((job.job_dir / "complete.json").read_text())["checks"]
+                 if c["name"] == "completion marker")
+    assert check["passed"] and check["writes_marker"] is False
+    assert "predates the completion marker (added in 209774d)" in check["detail"]
+    # A marker in the folder of an engine that cannot write one is not its own
+    job = submit(Path(tmp), new_engine=False, env={"PTM_FAKE_MARKER": "force"}, name="forced")
+    status = wait_for(job, ("DONE", "FAILED"))
+    assert status.state == "FAILED" and "this job's engine did not write" in status.reason
+
+
+def test_marker_support_reads_the_binary(tmp):
+    tmp = Path(tmp)
+    new, old = tmp / "new_engine", tmp / "old_engine"
+    new.write_bytes(b"\x7fELF..." + jobs.MARKER_WRITER_TEXT + b"\0abc1234")
+    old.write_bytes(b"\x7fELF... status=complete exit_code=0 engine=")
+    assert jobs.marker_support(new)["writes_marker"] is True
+    assert jobs.marker_support(old)["writes_marker"] is False
+    md5 = jobs.engine_run.file_md5(new)
+    assert jobs.marker_support(new, md5)["writes_marker"] is True
+    changed = jobs.marker_support(new, "0" * 32)
+    assert changed["writes_marker"] is None and "has changed since" in changed["detail"]
+    gone = jobs.marker_support(tmp / "absent")
+    assert gone["writes_marker"] is None and "cannot be read" in gone["detail"]
+    # The commit a marker names is looked for in the binary, then its libraries
+    lib = tmp / "libthermal.dylib"
+    lib.write_bytes(b"...fedcba9876...")
+    engine = {"path": str(new), "md5": md5, "libraries": [{"path": str(lib)}]}
+    assert jobs._binary_holds(engine, "abc1234") is True
+    assert jobs._binary_holds(engine, "fedcba9876") is True
+    assert jobs._binary_holds(engine, "0badc0ffee") is False
+    assert jobs._binary_holds(dict(engine, md5="0" * 32), "abc1234") is None
+
+
+def test_record_without_marker_support_is_judged_from_the_binary(tmp):
+    # A job record written before submit recorded the marker support
+    job = submit(tmp, env={"PTM_FAKE_MARKER": "skip"})
+    wait_for(job, ("DONE", "FAILED"))
+    record = json.loads((job.job_dir / "job.json").read_text())
+    del record["engine"]["completion_marker"]
+    check = next(c for c in jobs.output_checks(job.outdir, record)
+                 if c["name"] == "completion marker")
+    assert not check["passed"] and "did not mark the run complete" in check["detail"]
+    # The binary rebuilt since: whether it writes the marker cannot be told
+    record["engine"]["md5"] = "0" * 32
+    check = next(c for c in jobs.output_checks(job.outdir, record)
+                 if c["name"] == "completion marker")
+    assert not check["passed"] and check["writes_marker"] is None
+    assert "cannot be told" in check["detail"], check
 
 
 def test_exit_record_without_checks_is_exited_or_failed(tmp):
@@ -524,6 +629,11 @@ TESTS = [
     test_progress_lines_in_the_engine_formats,
     test_good_job_is_done_with_its_record,
     test_exit_zero_with_missing_frames_is_never_done,
+    test_exit_zero_without_the_marker_is_failed,
+    test_marker_must_record_a_complete_run_by_the_launched_engine,
+    test_older_engine_is_done_and_says_it_predates_the_marker,
+    test_marker_support_reads_the_binary,
+    test_record_without_marker_support_is_judged_from_the_binary,
     test_exit_record_without_checks_is_exited_or_failed,
     test_nonzero_exit_is_failed,
     test_hang_is_stalled_and_force_stop_ends_it,

@@ -6,7 +6,9 @@ key is checked against the keys the engine's parser reads
 (:mod:`ptm.engine_defaults`) and against the kind of value it reads, before
 anything runs. Each cell runs as a :mod:`ptm.jobs` job, and its state is
 that job's state: a cell is ``DONE`` only when its job's completion record
-exists and every output check passed. :meth:`Campaign.advance` submits the
+exists and every output check passed. A cell is one run of the engine, so
+for an engine that writes the completion marker ``run_complete.txt`` a cell
+whose run lacks it is ``FAILED`` (:func:`ptm.jobs.output_checks`). :meth:`Campaign.advance` submits the
 cells that have not run, up to a limit of jobs at once, and leaves ``DONE``
 cells alone. A ``FAILED`` or ``LOST`` cell runs again only when asked to.
 The campaign record ``campaign.json`` holds the base configuration's
