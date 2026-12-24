@@ -74,7 +74,6 @@ void printProgressBar(size_t current, size_t total, int barWidth = 50) {
 
 void fixOutOfRangeAlbedos(std::vector<double>& face_albedos, const std::shared_ptr<Mesh>& mesh);
 void exportAlbedoMapToFile(const std::string& filename, const std::vector<double>& albedos);
-std::vector<double> importAlbedoMapFromFile(const std::string& filename);
 
 
 /**
@@ -878,62 +877,5 @@ void exportAlbedoMapToFile(const std::string& filename, const std::vector<double
     }
     catch (const std::exception& e) {
         std::cerr << "Exception during file export: " << e.what() << std::endl;
-    }
-}
-
-/**
- * @brief Read a per-facet albedo file written by exportAlbedoMapToFile().
- *
- * Not called in this program.
- *
- * @param filename Path of the .bin file
- * @return The albedos, or an empty vector if the file is missing or its size
- *         is not sizeof(size_t) + 8 n bytes.
- */
-std::vector<double> importAlbedoMapFromFile(const std::string& filename) {
-    try {
-        if (!std::filesystem::exists(filename)) {
-            std::cerr << "File does not exist: " << filename << std::endl;
-            return {};
-        }
-        
-        std::uintmax_t fileSize = std::filesystem::file_size(filename);
-        if (fileSize < sizeof(size_t)) {
-            std::cerr << "File too small to be valid: " << filename << std::endl;
-            return {};
-        }
-        
-        std::ifstream file(filename, std::ios::binary);
-        if (!file) {
-            std::cerr << "Failed to open file for reading: " << filename << std::endl;
-            return {};
-        }
-        
-        size_t num_faces = 0;
-        file.read(reinterpret_cast<char*>(&num_faces), sizeof(num_faces));
-        
-        // The file must hold exactly the header and num_faces float64 values
-        size_t expected_size = sizeof(size_t) + num_faces * sizeof(double);
-        if (expected_size != fileSize) {
-            std::cerr << "File size mismatch. Expected: " << expected_size 
-                      << ", Actual: " << fileSize << std::endl;
-            return {};
-        }
-        
-        std::vector<double> albedos(num_faces);
-        
-        file.read(reinterpret_cast<char*>(albedos.data()), num_faces * sizeof(double));
-        
-        if (!file.good() && !file.eof()) {
-            std::cerr << "Error reading data from file: " << filename << std::endl;
-            return {};
-        }
-        
-        std::cout << "Successfully read " << num_faces << " albedo values from " << filename << std::endl;
-        return albedos;
-    }
-    catch (const std::exception& e) {
-        std::cerr << "Exception during file import: " << e.what() << std::endl;
-        return {};
     }
 }
