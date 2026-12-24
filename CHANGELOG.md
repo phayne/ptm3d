@@ -419,6 +419,10 @@
   average 12 K too cold at their maximum. The carbon dioxide cold traps (54 K) go from 0.02% to
   0.01% of the area and the water cold traps (110 K) from 1.94% to 1.90%. The limit is described
   in KNOWN_LIMITATIONS.md (item 14) and radiation-exchange.md §4.4. The engine default is unchanged.
+- **Removed: the second copy of the heat-capacity polynomial `cpAtT`:**
+  `lunar_property_map_generator` now uses the thermal module's `cpAtT`, which moved unchanged from
+  `thermal_property_map.cpp` to `planetary_properties.h`, a header the tool already includes. The
+  two copies were identical, and the tool's output is unchanged.
 
 ## v1.2.0 (2026-11-13): observing a simulated body, DEM heights, and the tutorials
 

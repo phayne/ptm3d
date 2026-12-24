@@ -88,6 +88,20 @@ struct ThermophysicalProperties {
     double grain_density = 0.0;   // Grain density [kg m^-3]. 0 = not known
 };
 
+/// cp(T) = cp0 + sum_j cpCoeff[j] T^(j+1) [J kg^-1 K^-1] (Hayne et al., 2017, Eq. A6).
+/// Values below 100 are replaced by 600 J kg^-1 K^-1. Used by thermal_property_map.cpp and
+/// lunar_property_map_generator.
+inline double cpAtT(const ThermophysicalProperties& props, double T) {
+    double cp = props.cp0;
+    double T_pow = T;
+    for (size_t j = 0; j < props.cpCoeff.size(); ++j) {
+        cp += props.cpCoeff[j] * T_pow;
+        T_pow *= T;
+    }
+    if (cp < 100.0) cp = 600.0;
+    return cp;
+}
+
 /**
  * @brief Bodies with built-in properties.
  *
