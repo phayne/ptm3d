@@ -722,6 +722,15 @@ jobs:
           grep -q '^PASS' depth_map_plan.log \
             || { echo '::error::test_depth_map_plan printed no PASS verdict'; exit 1; }
 
+      # The export check that stops a run with a missing or invalid surface temperature
+      # (0 K, NaN, a series that ends early) instead of writing a placeholder. Header only.
+      - name: Build + run temperature window check test
+        run: |
+          cmake --build build --target test_temperature_window -j2
+          ./build/bin/test_temperature_window | tee temperature_window.log
+          grep -q '^test_temperature_window: PASS' temperature_window.log \
+            || { echo '::error::test_temperature_window printed no PASS verdict'; exit 1; }
+
       - name: Build + run config YAML shape test
         run: |
           cmake --build build --target test_config_shape -j2

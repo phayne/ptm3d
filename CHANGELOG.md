@@ -25,6 +25,13 @@
   geothermal floor, and exit code 0. The driver now checks the size of the flux array and stops
   with exit code 1, as the SIMD path already did. Runs whose flux is computed are unchanged.
 
+- **Tests: the check that stops a run with a missing temperature is unit-tested:** the check that
+  runs before frames and statistics are written (`temperatureWindowComplete`) moves unchanged
+  from the driver to `src/cpp/main/temperature_window.h`. New test `test_temperature_window`,
+  run in CI, confirms that 0 K, NaN, an infinite or a negative value, and a series that ends
+  inside the window each stop the export, and that a complete window passes. No change to the
+  compiled engine's behavior.
+
 - **GPU thermal: a solve that does not complete stops the run (exit code 1):** when a persistent
   GPU thermal solve returned early (no kernel, a buffer or kernel-argument failure, a failed
   OpenCL call that was only logged), the run used to carry on with the batch's temperatures at
