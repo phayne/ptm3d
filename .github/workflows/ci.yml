@@ -257,6 +257,13 @@ jobs:
       - name: Engine run driver (ptm.run, no engine needed)
         run: python3 src/python/tests/test_engine_process.py
 
+      # GPU job admission against a fake engine, monitor and preflight, no GPU:
+      # one GPU job at a time with no configuration, the user settings, the
+      # optional machine policy (locks, idle time, engine source, preflight,
+      # temperature and time stops).
+      - name: GPU job admission (ptm.gpu_admission, fake engine)
+        run: python3 src/python/tests/test_gpu_admission.py
+
       # Detached jobs against a fake engine script: the job record, heartbeat,
       # states, stops, refusals (GPU, foreign view factors) and the command
       # that reproduces a job.
