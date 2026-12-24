@@ -47,6 +47,11 @@
   temperatures of the cold-trap faces rise by about 1 K (median 1.15 K, at most 2.0 K) and
   sunlit surfaces are unchanged (0.01 K). Only runs with beaming enabled change. New test:
   `test_beam_chi_reference`.
+- **Removed: the disabled block of `ptm_exosphere_main.cpp`:** about 1,600 lines inside `#if 0`
+  (a stand-alone `ExosphereSimulator`, a VTU exporter and a PLY loader that `main()` does not
+  use) are deleted. Nothing compiled changes. The `--equatorial-ice` and `--polar-ice` options
+  were already parsed and then ignored; they are left as they are.
+
 - **H-matrix view-factor build on arm64 (crash fix):** on Apple silicon the in-engine H-matrix
   build stopped with `Unhandled exception: vector` on rough meshes. Two different structures in
   the radiation module shared the name `radiation::RayCandidate`, and the linker merged the
