@@ -1,0 +1,38 @@
+{
+  "upload_type": "software",
+  "title": "PTM3D: Planetary Thermophysical Model 3D",
+  "version": "v1.3.0",
+  "creators": [
+    {
+      "name": "Hayne, Paul O.",
+      "affiliation": "Laboratory for Atmospheric and Space Physics, University of Colorado Boulder"
+    }
+  ],
+  "description": "<p>PTM3D computes illumination and surface and subsurface temperatures on three-dimensional topographic meshes of airless planetary surfaces, from centimeter-scale terrain to whole bodies. It traces direct sunlight from the finite solar disk, Earthshine and planetshine, and multiple scattering and thermal-infrared exchange between surfaces with Monte Carlo view factors, and solves one-dimensional heat conduction in each facet with optional lateral conduction, sub-facet roughness (beaming), and ice stability. Geometry and ephemerides come from SPICE.</p><p>This archive is a snapshot of the source code at the tagged release. The development repository is https://github.com/phayne/ptm3d, and the supporting input datasets are archived separately on Zenodo (https://doi.org/10.5281/zenodo.21693403).</p>",
+  "license": "MIT",
+  "keywords": [
+    "planetary science",
+    "thermal model",
+    "thermophysical model",
+    "illumination",
+    "radiosity",
+    "view factors",
+    "Moon",
+    "permanently shadowed regions",
+    "cold traps",
+    "SPICE"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/phayne/ptm3d",
+      "relation": "isDerivedFrom",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "10.5281/zenodo.21693403",
+      "relation": "references",
+      "resource_type": "dataset"
+    }
+  ],
+  "notes": "Development of PTM3D was supported in part by the National Aeronautics and Space Administration through the Moon3D project (80NSSC24M0170) and the Lunar Reconnaissance Orbiter project (NNG09EK06C)."
+}
