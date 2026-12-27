@@ -1,4 +1,5 @@
 # Citation metadata for PTM3D (Citation File Format, https://citation-file-format.github.io/)
+# Zenodo reads .zenodo.json, not this file, when it archives a release; keep the two in step.
 cff-version: 1.2.0
 message: "If you use PTM3D in your research, please cite it as below."
 title: "PTM3D: Planetary Thermophysical Model 3D"
@@ -11,9 +12,11 @@ authors:
 repository-code: "https://github.com/phayne/ptm3d"
 url: "https://github.com/phayne/ptm3d"
 license: MIT
-version: v1.2.0
-date-released: "2026-11-13"
-# doi: 10.5281/zenodo.XXXXXXX   # <- software-deposit DOI slot; fill when the CODE itself is deposited
+version: v1.3.0
+date-released: "2026-12-28"
+# After Zenodo archives v1.3.0, add the software concept DOI here (it resolves to the latest
+# release) and the version DOI of v1.3.0 under identifiers:
+# doi: 10.5281/zenodo.XXXXXXX
 identifiers:
   - type: doi
     value: "10.5281/zenodo.21693403"

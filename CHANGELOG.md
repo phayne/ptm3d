@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## v1.3.0 (2026-12-28): corrected beamed emission, eclipses between output times, and runs that stop on failure
+
+The engine reports itself as 1.3 (`engine 1.3` in the run log, `engine_version=1.3` in
+`provenance.txt`); the Python package is 0.6.0. Rebuild after updating: an engine built from an
+earlier revision keeps its old behavior. Entries marked "changes results" list the runs whose
+numbers differ from v1.2.0 with default settings.
 
 - **GPU thermal: a solve that does not complete stops the run (exit code 1):** when a persistent
   GPU thermal solve returned early (no kernel, a buffer or kernel-argument failure, a failed

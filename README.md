@@ -130,13 +130,20 @@ Details and figures are in [docs/VALIDATION.md](docs/VALIDATION.md).
   4.91 K). The reference values come from the Hayne et al. (2017) compilation, which shares an
   author with PTM3D.
 - For Diviner seasonal temperatures at a Haworth cold-trap site (240 m cells), the median bias
-  in summer maximum temperature on the cold-trap floor (n = 2,970) is −0.80 K (IQR 11.19 K)
-  with sub-facet roughness, and −10.30 K (IQR 10.38 K) without it.
+  in summer maximum temperature on the cold-trap floor (n = 2,970) is −0.61 K (IQR 11.19 K)
+  with sub-facet roughness, and −11.24 K (IQR 10.58 K) without it.
 
 ## Citation
 
-Please cite the software ([CITATION.cff](CITATION.cff)) and the supporting datasets on Zenodo:
-concept DOI [10.5281/zenodo.21693403](https://doi.org/10.5281/zenodo.21693403) (CC-BY-4.0).
+Each tagged release of PTM3D is archived on Zenodo, which gives every release its own DOI and
+gives the software a concept DOI that always resolves to the latest release. To make your
+results reproducible, cite the DOI of the release you used, shown on its Zenodo page and in
+[CITATION.cff](CITATION.cff) (GitHub's "Cite this repository" button formats it). A citation in
+APA style reads: Hayne, P. O. (2026). *PTM3D: Planetary Thermophysical Model 3D* (Version v1.3.0)
+[Software]. Zenodo, followed by the release DOI. Please also cite the supporting datasets on
+Zenodo: concept DOI [10.5281/zenodo.21693403](https://doi.org/10.5281/zenodo.21693403)
+(CC-BY-4.0). The method and its validation are described in Hayne et al. (2026, *Journal of
+Geophysical Research: Planets*).
 The thermal and radiation methods follow Hayne et al. (2017, [10.1002/2017JE005387](https://doi.org/10.1002/2017JE005387)),
 Hayne & Aharonson (2015, [10.1002/2015JE004887](https://doi.org/10.1002/2015JE004887)) and
 Paige et al. (2010, [10.1126/science.1187726](https://doi.org/10.1126/science.1187726)).
