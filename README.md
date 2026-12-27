@@ -130,8 +130,8 @@ Details and figures are in [docs/VALIDATION.md](docs/VALIDATION.md).
   4.91 K). The reference values come from the Hayne et al. (2017) compilation, which shares an
   author with PTM3D.
 - For Diviner seasonal temperatures at a Haworth cold-trap site (240 m cells), the median bias
-  in summer maximum temperature on the cold-trap floor (n = 2,970) is −0.80 K (IQR 11.19 K)
-  with sub-facet roughness, and −10.30 K (IQR 10.38 K) without it.
+  in summer maximum temperature on the cold-trap floor (n = 2,970) is −0.61 K (IQR 11.19 K)
+  with sub-facet roughness, and −11.24 K (IQR 10.58 K) without it.
 
 ## Citation
 
