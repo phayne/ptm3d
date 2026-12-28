@@ -134,6 +134,15 @@ export const api = {
     return { values: new Float32Array(buffer), field, step: sa, stepB: sb, info, faces: parseInt(headers.get('X-PTM-Faces'), 10) };
   },
 
+  // Ice products of a run for the Ice stability page (ptm_workbench.ice.ice_summary).
+  ice: id => getJson(`/api/run/${enc(id)}/ice`),
+
+  // One ice product as Run.stat reads it, float32, padded like a frame; a refusal is a 409.
+  async iceValues(id, field, pad) {
+    const { buffer, headers } = await getBinary(`/api/run/${enc(id)}/ice/${enc(field)}?pad=${pad}`);
+    return { values: new Float32Array(buffer), field, faces: parseInt(headers.get('X-PTM-Faces'), 10) };
+  },
+
   capabilities: () => getJson('/api/export/capabilities'),
   startExport: (kind, body) => postJson(`/api/export/${kind}`, body),
   jobs: () => getJson('/api/jobs'),

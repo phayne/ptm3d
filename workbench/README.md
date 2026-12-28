@@ -78,6 +78,17 @@ and nothing from the network. There is no build step.
   are equal; otherwise the page shows ptm.compare's reason and draws nothing
   until a pair of steps is given, which then moves both runs together. A
   picked facet shows both runs' series.
+- **Ice stability**: the run's own ice products, read with `Run.stat` at the
+  retention age of 1 Gyr (water ice is stable where a model layer still
+  holds ice after 1 Gyr). The depth of the ice table below the surface, with
+  facets that keep no ice within the column in gray, and the retention class
+  with a categorical legend, in 3-D and in the 2-D view. A header states the
+  criterion, the age, the column and the inventory from
+  `statistics/ice_retention.txt`; a picked facet gives its depth to stable
+  ice, "no stable ice within the column" or "not evaluated". A product that
+  `Run.stat` refuses (no record, another age, a checksum that does not match)
+  or that is absent is listed with the reason, and nothing is drawn in its
+  place. The legacy flux-threshold depth is named, not drawn.
 - **Restored view**: field, step, colormap, limits set by hand, 2-D or 3-D,
   and the picked facet are kept per run in the browser, and the Runs page
   links the page last open, so a closed browser picks up where it was.
@@ -127,6 +138,7 @@ against the schema (no other keys, ASCII text of bounded length, at most
 | `ptm_workbench/diagnostics.py` | the page's diagnostics record: schema, check, one-line summary, session log |
 | `ptm_workbench/maps.py` | longitude-latitude map mesh of a global run, and which 2-D view a run gets |
 | `ptm_workbench/actions.py` | exports (checked requests, one background job at a time) and comparisons |
+| `ptm_workbench/ice.py` | ice products of the Ice stability page, through `Run.stat` |
 | `ptm_workbench/static/` | page, styles, scripts; `js/renderer.js` is the renderer interface and `js/renderer_three.js` its three.js implementation |
 | `tests/test_workbench.py` | HTTP tests against run folders written in a temporary directory (`python3 workbench/tests/test_workbench.py`) |
 | `tests/test_ptm_import.py` | which `ptm` is imported when an older one is first on the path: this checkout's, or a refusal naming the one imported (`python3 workbench/tests/test_ptm_import.py`) |
