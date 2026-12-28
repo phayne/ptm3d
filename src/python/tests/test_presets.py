@@ -82,10 +82,10 @@ def test_tables_cover_every_implemented_body():
     """Each per-body table has exactly the engine's bodies; SPINUP holds the first-cut values."""
     bodies = set(IMPLEMENTED_BODIES)
     assert set(presets.SPINUP) == {f"global_body/{b}" for b in bodies}, presets.SPINUP.keys()
-    for table in (presets._DEFAULT_RESOLUTION, presets._DEFAULT_START,
-                  presets._INCIDENCE_ANGLE_ALBEDO):
-        assert set(table) == bodies, table
-    assert presets._DEFAULT_RESOLUTION == {"Moon": 3, "Europa": 4, "Mercury": 3}
+    assert set(presets._BODY_ROWS) == bodies, presets._BODY_ROWS.keys()
+    assert {b: r["resolution"] for b, r in presets._BODY_ROWS.items()} == \
+        {"Moon": 3, "Europa": 4, "Mercury": 3}
+    assert set(presets.model_types()[0].bodies) == bodies
     for body, orbits in FIRST_CUT_SPINUP.items():
         row = presets.SPINUP[f"global_body/{body}"]
         assert set(row) == {"equilibration_orbits", "seed_seasonal", "status", "evidence"}, row
@@ -109,7 +109,7 @@ def test_identity_keys_on_every_body_and_window():
         assert flat["radiation.enabled"] is False
         assert flat["illumination.use_albedo_map"] is False
         assert flat["thermal.use_gpu"] is False
-        assert flat["mesh.resolution"] == presets._DEFAULT_RESOLUTION[setup.body]
+        assert flat["mesh.resolution"] == presets._BODY_ROWS[setup.body]["resolution"]
         want = {"Moon": True, "Europa": True, "Mercury": False}[setup.body]
         assert flat["thermophysical.incidence_angle_albedo"] is want, setup.body
 
@@ -206,10 +206,15 @@ def test_quickstart_differences_are_documented():
         reasons = {d[0]: d[3] for d in diff}
         assert "pending decision" in reasons["thermal.equilibration_orbits"]
         assert "solar day / 96" in reasons["simulation.timesteps"]
+        if body == "Europa":
+            assert reasons["output.vtk_mode"].endswith("output.format is binary."), reasons
     # A difference nobody documented has an empty reason.
     setup = presets.build("global_body", body="Moon")
     other = {"thermal": {"crater_dd_ratio": 5.0}}
     assert [d for d in setup.diff(other) if d[0] == "thermal.crater_dd_ratio"][0][3] == ""
+    # An empty or null section sets nothing.
+    assert setup.diff({"radiation": {}, "output": None, "simulation": {"body": "Moon"},
+                       "thermal": {}}) == setup.diff({"simulation": {"body": "Moon"}})
     # 1 is not true to the engine (yaml-cpp reads only true/yes/on... as a bool), and
     # 32 equals 32.0.
     other = {"thermal": {"run_thermal_mesh": 1, "equilibration_orbits": 32}}
@@ -322,6 +327,8 @@ def test_refusals():
     _raises(lambda: build("small_body", body="Moon"), "Unknown model type")
     _raises(lambda: build("global_body", body="Bennu"), "not a body the engine implements")
     _raises(lambda: build("global_body", body="Moon", where="85S"), "whole of Moon")
+    _raises(lambda: build("global_body", body="Moon", where=3), "whole of Moon")
+    assert build("global_body", body="Moon", where=" Global").where == "global"
     _raises(lambda: build("global_body", body="Moon", window="yearly"), "Unknown window")
     _raises(lambda: build("global_body", body="Moon", choices={"albedo": 0.1}),
             "Unknown choice 'albedo'")
@@ -330,13 +337,50 @@ def test_refusals():
     _raises(lambda: build("global_body", body="Moon", window="custom"), "duration_days")
     for bad in ({"resolution": True}, {"resolution": 0}, {"resolution": 3.0},
                 {"threads": -1}, {"start_time": "2026-04-05"}, {"start_time": 20260405},
+                {"start_time": "2026-4-5T0:0:0"}, {"start_time": "2026-04-05T00:00:00Z"},
                 {"output_directory": " "}):
         _raises(lambda bad=bad: build("global_body", body="Moon", choices=bad), "must be")
-    for bad in (-1.0, 0, math.nan, math.inf, "2"):
+    for bad in (-1.0, 0, math.nan, math.inf, "2", True, 10 ** 400):
         _raises(lambda bad=bad: build("global_body", body="Moon", window="custom",
                                       choices={"duration_days": bad}), "must be")
     _raises(lambda: build("global_body", body="Moon", window="custom",
                           choices={"duration_days": 1.0, "timesteps": 0}), "must be")
+
+
+def test_choices_stored_as_plain_values():
+    """A float subclass (a numpy float, say) is stored as a float, so script() stays runnable."""
+    class Days(float):
+        def __repr__(self):
+            return f"Days({float(self)})"
+
+    setup = presets.build("global_body", body="Moon", window="custom",
+                          choices={"duration_days": Days(2.0)})
+    assert type(setup.choices["duration_days"]) is float, setup.choices
+    assert "Days(" not in setup.script() and "'duration_days': 2.0" in setup.script()
+    assert type(setup.config["simulation"]["duration_days"]) is float
+
+
+def test_coarse_custom_cadence_warned():
+    """A custom output step longer than the cadence offered is a warning in Setup.issues."""
+    setup = presets.build("global_body", body="Moon", window="custom",
+                          choices={"duration_days": 300.0, "timesteps": 100})
+    issues = [i for i in setup.issues if i.key == "simulation.timesteps"]
+    assert len(issues) == 1 and issues[0].severity == "warning", setup.issues
+    assert "7200 or more" in issues[0].action, issues[0]
+    exact = presets.build("global_body", body="Europa", window="custom",
+                          choices={"duration_days": 3.55, "timesteps": 96})
+    assert exact.issues == [], exact.issues
+
+
+def test_body_without_a_row_is_refused():
+    """A body the engine implements but the preset has no row for is refused, not guessed."""
+    row = presets._BODY_ROWS.pop("Mercury")
+    try:
+        _raises(lambda: presets.build("global_body", body="Mercury"), "no preset for Mercury")
+        _raises(lambda: presets.model_types()[0].defaults("Mercury"), "no preset for Mercury")
+        _raises(lambda: presets.model_types()[0].windows("Mercury"), "no preset for Mercury")
+    finally:
+        presets._BODY_ROWS["Mercury"] = row
 
 
 TESTS = [
@@ -351,6 +395,9 @@ TESTS = [
     test_changed_lists_every_key_with_source_and_reason,
     test_script_round_trip,
     test_refusals,
+    test_choices_stored_as_plain_values,
+    test_coarse_custom_cadence_warned,
+    test_body_without_a_row_is_refused,
 ]
 
 

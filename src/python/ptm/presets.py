@@ -95,21 +95,31 @@ SPINUP: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Icosphere level offered by default: small runs that finish in minutes on a
-# laptop CPU, the sizes the spin-up lengths above were tested at.
-_DEFAULT_RESOLUTION = {"Moon": 3, "Europa": 4, "Mercury": 3}
-
-# Window start offered by default: the date the spin-up length was tested at.
-_DEFAULT_START = {"Moon": "2026-04-05T00:00:00", "Europa": "2025-01-01T00:00:00",
-                  "Mercury": "2026-01-01T00:00:00"}
-
-# Albedo law per body, with the reason (thermophysical.incidence_angle_albedo).
-_INCIDENCE_ANGLE_ALBEDO = {
-    "Moon": (True, "Directional albedo, rising toward a grazing Sun: the law validated "
-                   "for the Moon. Without it, noon at 60 deg latitude runs about 14 K warm."),
-    "Europa": (True, "Directional albedo, as in the shipped Europa quickstart and the "
-                     "spin-up test of this preset."),
-    "Mercury": (False, "Constant albedo, as in the spin-up test of this preset."),
+# One row per body. resolution: icosphere level offered by default, a run of
+# minutes on a laptop CPU and the size the spin-up length was tested at.
+# start_time: window start offered by default, the date the spin-up length was
+# tested at. albedo: thermophysical.incidence_angle_albedo, with the reason.
+# A body the engine implements without a row here (or in SPINUP) is not
+# offered, and test_presets fails until both rows are added.
+_BODY_ROWS: Dict[str, Dict[str, Any]] = {
+    "Moon": {
+        "resolution": 3,
+        "start_time": "2026-04-05T00:00:00",
+        "albedo": (True, "Directional albedo, rising toward a grazing Sun: the law validated "
+                         "for the Moon. Without it, noon at 60 deg latitude runs about 14 K "
+                         "warm."),
+    },
+    "Europa": {
+        "resolution": 4,
+        "start_time": "2025-01-01T00:00:00",
+        "albedo": (True, "Directional albedo, as in the shipped Europa quickstart and the "
+                         "spin-up test of this preset."),
+    },
+    "Mercury": {
+        "resolution": 3,
+        "start_time": "2026-01-01T00:00:00",
+        "albedo": (False, "Constant albedo, as in the spin-up test of this preset."),
+    },
 }
 
 _CHOICES = ("resolution", "start_time", "threads", "output_directory", "duration_days",
@@ -122,9 +132,9 @@ _SPINUP_REASON = "Spin-up length, pending decision. Tested by {evidence}."
 # config sets them.
 _NOT_WRITTEN = {
     "output.directory": "Chosen by the caller; ptm.jobs.submit sets it with --output.",
-    "thermal.threads": "Chosen by the caller (threads); 0, the engine default, uses every core.",
-    "output.vtk_mode": ("Read only when output.format is vtk; these presets leave it at the "
-                        "default, binary."),
+    "thermal.threads": "Chosen by the caller (choice threads); 0 uses every core.",
+    "output.vtk_mode": ("Read only when output.format is vtk; this config's output.format is "
+                        "{output.format}."),
 }
 _SPINUP_NOT_WRITTEN = ("The preset leaves every spin-up key other than equilibration_orbits "
                        "at the engine default.")
@@ -231,8 +241,8 @@ class ModelType:
         dict
             ``{"resolution": int, "start_time": str}``.
         """
-        name = _body_name(body)
-        return {"resolution": _DEFAULT_RESOLUTION[name], "start_time": _DEFAULT_START[name]}
+        row = _BODY_ROWS[_body_name(body)]
+        return {"resolution": row["resolution"], "start_time": row["start_time"]}
 
 
 _GLOBAL = ModelType(
@@ -240,7 +250,8 @@ _GLOBAL = ModelType(
     title="Global body",
     summary=("A whole implemented body as an icosphere, with its built-in properties and "
              "SPICE ephemeris. No radiation between faces: a convex sphere has none."),
-    bodies=tuple(IMPLEMENTED_BODIES),
+    bodies=tuple(b for b in IMPLEMENTED_BODIES
+                 if b in _BODY_ROWS and f"{GLOBAL_BODY}/{b}" in SPINUP),
     choices=_CHOICES,
 )
 
@@ -258,9 +269,10 @@ def model_types(body: Optional[str] = None) -> List[ModelType]:
     list of ModelType
         Empty if none is offered for the body yet.
     """
-    if body is None or body_capabilities.is_implemented(body):
+    if body is None:
         return [_GLOBAL]
-    return []
+    lowered = str(body).strip().lower()
+    return [_GLOBAL] if any(lowered == b.lower() for b in _GLOBAL.bodies) else []
 
 
 @dataclass(frozen=True)
@@ -281,10 +293,12 @@ class Setup:
         ``(key, value, source, reason)`` for every key in ``config``, in
         engine order. ``source`` is ``"user"`` (from an argument or a choice),
         ``"preset"`` (a value the preset chose that differs from the engine
-        default) or ``"identity"`` (written although it equals the engine
+        default, and the spin-up keys from :data:`SPINUP` whatever their
+        value) or ``"identity"`` (written although it equals the engine
         default, so the config does not depend on it).
     issues : list of ptm.config.Issue
-        :func:`ptm.config.validate` of ``config``.
+        :func:`ptm.config.validate` of ``config``, then the preset's own
+        warnings (a custom output step longer than the cadence offered).
     header : str
         Comment at the top of the written config.
     """
@@ -352,7 +366,7 @@ class Setup:
             why the preset leaves the key out, or ``""`` if neither is known.
         """
         specs = config.schema()
-        ours, theirs = _flat(self.config), _flat(other)
+        ours, theirs = _flat(self.config, specs), _flat(other, specs)
         reasons = {key: reason for key, _, _, reason in self.changed}
         out = []
         for key in sorted(set(ours) | set(theirs)):
@@ -360,7 +374,8 @@ class Setup:
             a, b = ours.get(key, default), theirs.get(key, default)
             if _same(a, b):
                 continue
-            reason = reasons.get(key) or _NOT_WRITTEN.get(key, "")
+            reason = reasons.get(key) or _NOT_WRITTEN.get(key, "").replace(
+                "{output.format}", str(ours.get("output.format", specs["output.format"].default)))
             if not reason and key in specs and _is_spinup_key(key):
                 reason = _SPINUP_NOT_WRITTEN
             out.append((key, a, b, reason))
@@ -440,13 +455,14 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     if model_type != GLOBAL_BODY:
         raise PresetError(f"Unknown model type {model_type!r}. Offered: {GLOBAL_BODY!r}.")
     name = _body_name(body)
-    if where not in (None, "global"):
-        raise PresetError(f"A global-body setup covers the whole of {name}, so where must be "
-                          f"None or 'global', not {where!r}.")
+    if where is not None:
+        if not isinstance(where, str) or where.strip().lower() != "global":
+            raise PresetError(f"A global-body setup covers the whole of {name}, so where must "
+                              f"be None or 'global', not {where!r}.")
+        where = "global"
     if window not in WINDOWS:
         raise PresetError(f"Unknown window {window!r}. Offered: {', '.join(WINDOWS)}.")
-    given = dict(choices or {})
-    _check_choices(given, window)
+    given = _check_choices(dict(choices or {}), window)
     spin = SPINUP.get(f"{model_type}/{name}")
     if spin is None:
         raise PresetError(f"No tested spin-up length for {model_type}/{name}, so there is no "
@@ -494,7 +510,7 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     if spin["seed_seasonal"] is not None:
         put("thermal.seed_seasonal", spin["seed_seasonal"],
             _SPINUP_REASON.format(evidence=spin["evidence"]), "preset")
-    albedo_law, albedo_reason = _INCIDENCE_ANGLE_ALBEDO[name]
+    albedo_law, albedo_reason = _BODY_ROWS[name]["albedo"]
     put("thermophysical.incidence_angle_albedo", albedo_law, albedo_reason)
     put("radiation.enabled", False,
         "A convex sphere has no face that sees another, so no light or heat passes between "
@@ -513,7 +529,8 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
         if source is None:
             source = "identity" if _same(value, specs[key].default) else "preset"
         if source == "identity":
-            reason += " Equal to the engine default, and written so the config does not depend on it."
+            reason += (" Equal to the engine default, and written so the config does not "
+                       "depend on it.")
         sources[key] = (value, source, reason)
     order = list(specs)
     changed = [(key, *sources[key]) for key in sorted(sources, key=order.index)]
@@ -521,8 +538,17 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
               f"written by ptm.presets.\n"
               f"Spin-up length {spin['equilibration_orbits']:g} orbits, status: "
               f"{spin['status']}.")
-    return Setup(model_type, name, where, window, given, cfg, changed, config.validate(cfg),
-                 header)
+    issues = config.validate(cfg)
+    step_h = cfg["simulation"]["duration_days"] * 24.0 / cfg["simulation"]["timesteps"]
+    if step_h > cadence_hours(name) * (1 + 1e-12):
+        frames = recommended_timesteps(name, cfg["simulation"]["duration_days"])
+        issues.append(config.Issue(
+            "simulation.timesteps", "warning",
+            f"Output every {step_h:.4g} h, longer than the cadence offered for {name}, "
+            f"{_cadence_text(name)}, so the frames may miss the peak and the minimum of the "
+            f"diurnal cycle.",
+            f"Set timesteps to {frames} or more, or leave it out."))
+    return Setup(model_type, name, where, window, given, cfg, changed, issues, header)
 
 
 _CADENCE_WHY = ("a smooth sphere has no brief sunlit flashes behind horizons, so the "
@@ -577,6 +603,9 @@ def _body_name(body: Any) -> str:
     lowered = str(body or "").strip().lower()
     for name in IMPLEMENTED_BODIES:
         if lowered == name.lower():
+            if name not in _BODY_ROWS:
+                raise PresetError(f"There is no preset for {name} yet: it has no row of "
+                                  f"defaults in ptm.presets.")
             return name
     raise PresetError(f"{body!r} is not a body the engine implements. Implemented: "
                       f"{', '.join(IMPLEMENTED_BODIES)}.")
@@ -587,8 +616,16 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _check_choices(given: Mapping[str, Any], window: str) -> None:
-    """Refuse an unknown choice or a value of the wrong type or range."""
+def _check_choices(given: Mapping[str, Any], window: str) -> Dict[str, Any]:
+    """Refuse an unknown choice or a value of the wrong type or range.
+
+    Returns
+    -------
+    dict
+        The choices with each value as a plain int, float or str, so that
+        ``repr`` of it is Python any interpreter reads (a numpy float is
+        accepted for a float and stored as a float).
+    """
     for key in given:
         if key not in _CHOICES:
             raise PresetError(f"Unknown choice {key!r}. Accepted: {', '.join(_CHOICES)}.")
@@ -598,30 +635,43 @@ def _check_choices(given: Mapping[str, Any], window: str) -> None:
     if window == "custom" and "duration_days" not in given:
         raise PresetError("A custom window needs choices['duration_days'].")
     checks = {
-        "resolution": (lambda v: _is_int(v) and v >= 1, "an int >= 1"),
-        "threads": (lambda v: _is_int(v) and v >= 0, "an int >= 0"),
-        "timesteps": (lambda v: _is_int(v) and v >= 1, "an int >= 1"),
-        "duration_days": (lambda v: (_is_int(v) or isinstance(v, float)) and math.isfinite(v)
-                          and v > 0, "a number > 0"),
-        "output_directory": (lambda v: isinstance(v, str) and v.strip() != "",
+        "resolution": (lambda v: _is_int(v) and v >= 1, int, "an int >= 1"),
+        "threads": (lambda v: _is_int(v) and v >= 0, int, "an int >= 0"),
+        "timesteps": (lambda v: _is_int(v) and v >= 1, int, "an int >= 1"),
+        "duration_days": (_is_positive_number, float, "a finite number > 0"),
+        "output_directory": (lambda v: isinstance(v, str) and v.strip() != "", str,
                              "a non-empty string"),
-        "start_time": (_is_start_time, "UTC text YYYY-MM-DDTHH:MM:SS"),
+        "start_time": (_is_start_time, str, "UTC text YYYY-MM-DDTHH:MM:SS"),
     }
+    out = {}
     for key, value in given.items():
-        ok, wanted = checks[key]
+        ok, plain, wanted = checks[key]
         if not ok(value):
             raise PresetError(f"choices[{key!r}] must be {wanted}, not {value!r}.")
+        out[key] = plain(value)
+    return out
+
+
+def _is_positive_number(value: Any) -> bool:
+    """True for a finite int or float > 0 (not a bool)."""
+    if not (_is_int(value) or isinstance(value, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and number > 0
 
 
 def _is_start_time(value: Any) -> bool:
-    """True for text of the form YYYY-MM-DDTHH:MM:SS."""
+    """True for text of the form YYYY-MM-DDTHH:MM:SS, zero-padded."""
     if not isinstance(value, str):
         return False
+    fmt = "%Y-%m-%dT%H:%M:%S"
     try:
-        datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
+        return datetime.strptime(value, fmt).strftime(fmt) == value
     except ValueError:
         return False
-    return True
 
 
 def _is_spinup_key(key: str) -> bool:
@@ -630,13 +680,23 @@ def _is_spinup_key(key: str) -> bool:
     return leaf.startswith(("equilibration_", "seed_", "spinup_"))
 
 
-def _flat(cfg: Mapping[str, Any], prefix: str = "") -> Dict[str, Any]:
-    """``{dotted key: value}`` of the leaves of a nested config."""
+def _flat(cfg: Mapping[str, Any], specs: Mapping[str, Any],
+          prefix: str = "") -> Dict[str, Any]:
+    """``{dotted key: value}`` of the leaves of a nested config.
+
+    A map below a key the engine reads is one value (``engine_env``, or a
+    map where the engine expects a scalar). An empty or null section, or
+    sub-map, that is not itself an engine key sets nothing and is left out.
+    """
     out = {}
     for name, value in (cfg or {}).items():
         key = f"{prefix}{name}"
-        if isinstance(value, Mapping) and value and key != "engine_env":
-            out.update(_flat(value, key + "."))
+        if key in specs or key == "engine_env":
+            out[key] = value
+        elif isinstance(value, Mapping) and value:
+            out.update(_flat(value, specs, key + "."))
+        elif value in ({}, None) and any(k.startswith(key + ".") for k in specs):
+            continue
         else:
             out[key] = value
     return out
