@@ -11,12 +11,22 @@
  * max_timesteps_per_dispatch timesteps, sized so that one launch stays under
  * the budget of dispatchTargetSeconds().
  *
- * `ptm_thermal_sim --calibrate-gpu` (or the in-run auto-calibration) measures
- * the per-timestep kernel cost and writes the profile, a flat JSON object of
- * scalars. It is read by loadMachineProfile() here and by
- * scripts/ptm_run_guard.py. A host without a profile uses conservativeDefault()
- * and is warned. The JSON is written and parsed by hand, so the GPU code needs
- * no JSON library.
+ * `ptm_thermal_sim --calibrate-gpu` measures the per-timestep kernel cost and
+ * writes the host profile, a flat JSON object of scalars, through
+ * saveHostMachineProfile(), which first keeps the previous file as a
+ * time-stamped backup. Only that command writes the host profile. The in-run
+ * auto-calibration of an ordinary run measures the run's own grid and stores
+ * the result in the per-grid cache only (saveAutoCalibration()), so a run on
+ * a small or unusual grid cannot replace the host profile.
+ *
+ * The profile is read by loadMachineProfile() here and by
+ * scripts/ptm_run_guard.py. A host without a usable profile uses
+ * conservativeDefault() and is warned; so does a profile that is incomplete or
+ * implausible. A stored ceiling is only an upper bound: every GPU solve starts
+ * at the conservative 50 timesteps per launch and sizes later launches from
+ * the duration of earlier ones (enqueuePersistentSelfChunked in thermal_opencl.cpp).
+ * The JSON is written and parsed by hand, so the GPU code needs no JSON
+ * library.
  */
 
 #include <algorithm>
@@ -117,14 +127,26 @@ inline std::string dispatchTargetSource() {
     return dispatch_target_detail::state().source;
 }
 
+/// Largest plausible step ceiling. A calibration on the run's own grid is capped
+/// here, and a stored profile above it is rejected on load.
+constexpr int kMaxPlausibleTimestepsPerDispatch = 50000;
+
 /// Calibrated GPU dispatch limits of one host, as stored in machine_profile.json.
 struct MachineProfile {
-    int         schema_version          = 2;
+    int         schema_version          = 3;
     bool        valid                   = false;   // true only if loaded from a real file
     std::string source                  = "conservative-default";
     std::string host                    = "";
     std::string device_name             = "";
     std::string created_utc             = "";
+
+    // Provenance (schema 3): the engine that produced the profile, as
+    // "<version> @ <git sha>", and 1 once the profiling pass finished. The
+    // flag is the last field written, so a file cut short is incomplete.
+    // Schema-2 files carry neither field; they were written only after a
+    // finished pass and are accepted.
+    std::string engine                  = "";
+    int         pass_complete           = 0;
 
     // The enforced limits.
     double      safe_dispatch_ceiling_s = kDefaultDispatchTargetSeconds;  // budget at calibration [s] (launches use dispatchTargetSeconds())
@@ -356,12 +378,46 @@ inline bool loadMachineProfile(MachineProfile& out, const std::string& path = ""
     getDouble(text, "dt_output_probe_s", mp.dt_output_probe_s);
     getDouble(text, "kappa_probe", mp.kappa_probe);
     getInt(text, "is_run_grid", mp.is_run_grid);
+    // Schema-3 provenance (absent on older profiles).
+    getStr(text, "engine", mp.engine);
+    getInt(text, "pass_complete", mp.pass_complete);
 
     // A non-positive ceiling means a corrupt profile.
     if (mp.max_timesteps_per_dispatch <= 0 || mp.safe_dispatch_ceiling_s <= 0.0) {
         std::cerr << "[machine-profile] WARNING: profile at " << p
                   << " has a non-positive dispatch ceiling; ignoring it and "
                      "using conservative defaults.\n";
+        return false;
+    }
+    // A schema-3 profile records that its profiling pass finished. Without
+    // the flag the file was cut short or written by an unfinished pass.
+    if (mp.schema_version >= 3 && mp.pass_complete != 1) {
+        std::cerr << "[machine-profile] WARNING: profile at " << p
+                  << " is incomplete (its profiling pass did not finish); "
+                     "ignoring it. GPU launches start at the conservative "
+                  << MachineProfile::conservativeDefault().max_timesteps_per_dispatch
+                  << " timesteps and are sized from the duration of earlier launches. Run "
+                     "`ptm_thermal_sim --calibrate-gpu` to replace it.\n";
+        return false;
+    }
+    // Values no measurement can produce.
+    const bool finite = std::isfinite(mp.safe_dispatch_ceiling_s) &&
+                        std::isfinite(mp.kernel_ms_per_step_per_batch) &&
+                        std::isfinite(mp.overhead_per_batch_s) &&
+                        std::isfinite(mp.dz_min_probe) &&
+                        std::isfinite(mp.kappa_probe) &&
+                        std::isfinite(mp.dt_output_probe_s);
+    if (!finite || mp.kernel_ms_per_step_per_batch < 0.0 ||
+        mp.overhead_per_batch_s < 0.0 ||
+        mp.max_timesteps_per_dispatch > kMaxPlausibleTimestepsPerDispatch) {
+        std::cerr << "[machine-profile] WARNING: profile at " << p
+                  << " is implausible (a value is not finite, a cost is negative, "
+                     "or the ceiling " << mp.max_timesteps_per_dispatch
+                  << " exceeds " << kMaxPlausibleTimestepsPerDispatch
+                  << " timesteps); ignoring it. GPU launches start at the "
+                     "conservative "
+                  << MachineProfile::conservativeDefault().max_timesteps_per_dispatch
+                  << " timesteps and are sized from the duration of earlier launches.\n";
         return false;
     }
     // A ceiling calibrated against a larger budget must not survive a load.
@@ -389,9 +445,13 @@ inline MachineProfile loadMachineProfileOrDefault(const std::string& path = "") 
 }
 
 /// Write the profile as flat JSON to `path` (or the default path if empty),
-/// creating the parent directory. The source field is written as
-/// "calibrate-gpu". Returns false on any failure, with a warning for a path
-/// that cannot be resolved or opened. Strings are written without escaping.
+/// creating the parent directory. The file is written beside the target and
+/// renamed over it, so a reader never sees a partial file. The source field is
+/// written as "calibrate-gpu" and pass_complete last. Returns false on any
+/// failure, with a warning for a path that cannot be resolved or written.
+/// Strings are written without escaping. Writes any path it is given: the
+/// host profile is written through saveHostMachineProfile(), the per-grid
+/// cache through saveAutoCalibration().
 inline bool saveMachineProfile(const MachineProfile& p, const std::string& path = "") {
     std::string full = path.empty() ? machine_profile_detail::defaultProfilePath() : path;
     if (full.empty()) {
@@ -400,9 +460,10 @@ inline bool saveMachineProfile(const MachineProfile& p, const std::string& path 
         return false;
     }
     machine_profile_detail::mkdirParents(full);
-    std::ofstream f(full);
+    const std::string tmp = full + ".tmp";
+    std::ofstream f(tmp);
     if (!f.good()) {
-        std::cerr << "[machine-profile] failed to open " << full << " for writing.\n";
+        std::cerr << "[machine-profile] failed to open " << tmp << " for writing.\n";
         return false;
     }
     f.setf(std::ios::fixed);
@@ -424,9 +485,67 @@ inline bool saveMachineProfile(const MachineProfile& p, const std::string& path 
     f << "  \"kappa_probe\": " << p.kappa_probe << ",\n";
     f << std::fixed;
     f << "  \"dt_output_probe_s\": " << p.dt_output_probe_s << ",\n";
-    f << "  \"is_run_grid\": " << p.is_run_grid << "\n";
+    f << "  \"is_run_grid\": " << p.is_run_grid << ",\n";
+    f << "  \"engine\": \"" << p.engine << "\",\n";
+    f << "  \"pass_complete\": " << p.pass_complete << "\n";
     f << "}\n";
-    return f.good();
+    f.close();
+    if (!f) {
+        std::cerr << "[machine-profile] failed to write " << tmp << ".\n";
+        std::remove(tmp.c_str());
+        return false;
+    }
+    if (std::rename(tmp.c_str(), full.c_str()) != 0) {
+        std::cerr << "[machine-profile] failed to move " << tmp << " to " << full << ".\n";
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+/// Write the host profile, keeping the previous file.
+///
+/// If a file exists at the resolved path, it is first copied to
+/// "<path>.bak-<UTC time stamp>" (with "-2", "-3", ... appended if that name
+/// is taken). If the copy fails, nothing is written. Only the explicit
+/// `ptm_thermal_sim --calibrate-gpu` command calls this.
+///
+/// @param p           Profile to write
+/// @param path        Target, or empty for $PTM_MACHINE_PROFILE or
+///                    $HOME/.ptm3d/machine_profile.json
+/// @param backup_path Receives the backup's path, empty if there was no
+///                    previous file
+/// @return true if the backup (when needed) and the write both succeeded.
+inline bool saveHostMachineProfile(const MachineProfile& p, const std::string& path,
+                                   std::string& backup_path) {
+    backup_path.clear();
+    const std::string full = path.empty() ? machine_profile_detail::defaultProfilePath()
+                                          : path;
+    if (full.empty()) return saveMachineProfile(p, full);   // reports the error
+    std::ifstream old(full, std::ios::binary);
+    if (old.good()) {
+        // Time stamp without separators that a file name cannot hold
+        std::string stamp = machine_profile_detail::utcNow();
+        stamp.erase(std::remove(stamp.begin(), stamp.end(), '-'), stamp.end());
+        stamp.erase(std::remove(stamp.begin(), stamp.end(), ':'), stamp.end());
+        std::string bak = full + ".bak-" + stamp;
+        struct stat st{};
+        for (int n = 2; ::stat(bak.c_str(), &st) == 0; ++n)
+            bak = full + ".bak-" + stamp + "-" + std::to_string(n);
+        std::stringstream bytes;
+        bytes << old.rdbuf();   // an empty file leaves `bytes` empty
+        std::ofstream out(bak, std::ios::binary);
+        out << bytes.str();
+        out.close();
+        if (!out) {
+            std::cerr << "[machine-profile] failed to keep the previous profile as "
+                      << bak << "; the profile at " << full << " was NOT replaced.\n";
+            std::remove(bak.c_str());
+            return false;
+        }
+        backup_path = bak;
+    }
+    return saveMachineProfile(p, full);
 }
 
 // ---------------------------------------------------------------------------
@@ -514,6 +633,27 @@ inline std::string calibCacheFileForGrid(int n_layers, double dz_min,
                   "/profile_nl%d_dz%.3e_dt%.1f_k%.3e_b%d.json",
                   n_layers, dz_min, dt_s, kappa, batch);
     return dir + buf;
+}
+
+/// Store the result of an in-run auto-calibration in the per-grid cache.
+///
+/// This is the only write of an ordinary run: the host profile is left
+/// unchanged, so the last grid a run happened to calibrate does not become the
+/// host's profile. Re-calibrating the same grid overwrites its cache file.
+///
+/// @param p          Profile calibrated on the run's grid
+/// @param n_layers   Layers per column
+/// @param dz_min     Thinnest near-surface layer [m]
+/// @param dt_s       Largest timestep the run passes to the kernel [s]
+/// @param kappa      Near-surface diffusivity [m^2 s^-1]
+/// @param batch      Faces per GPU batch
+/// @param cache_file Receives the cache file's path
+/// @return true if the cache file was written.
+inline bool saveAutoCalibration(const MachineProfile& p, int n_layers, double dz_min,
+                                double dt_s, double kappa, int batch,
+                                std::string& cache_file) {
+    cache_file = calibCacheFileForGrid(n_layers, dz_min, dt_s, kappa, batch);
+    return !cache_file.empty() && saveMachineProfile(p, cache_file);
 }
 
 /// Scan the cache for a profile whose grid matches this run (directory order).

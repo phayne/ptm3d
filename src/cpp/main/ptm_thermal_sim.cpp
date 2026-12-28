@@ -11580,8 +11580,7 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
     if (pr.is_run_grid) {
         // The run's own grid: max_ts_raw already bounds the dispatch time, so
         // only a loose cap remains, against a slope near zero
-        constexpr long kAbsSanityCap = 50000;
-        cap = kAbsSanityCap;
+        cap = gpu::kMaxPlausibleTimestepsPerDispatch;
         max_ts = static_cast<int>(std::min<long>(max_ts_raw, cap));
         if (max_ts < 1) max_ts = 1;
         if (max_ts_raw > cap) {
@@ -11595,8 +11594,10 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
         }
     } else {
         // A generic grid may not represent the run, so the ceiling is capped at
-        // safety_factor times the conservative default, with a warning
-        cap = static_cast<long>(pr.safety_factor * conservative);
+        // safety_factor times the conservative default, with a warning, and
+        // never above the cap a stored profile is checked against on load
+        cap = std::min<long>(static_cast<long>(pr.safety_factor * conservative),
+                             gpu::kMaxPlausibleTimestepsPerDispatch);
         max_ts = static_cast<int>(std::min<long>(max_ts_raw, cap));
         if (max_ts < 1) max_ts = 1;
         if (max_ts_raw > cap) {
@@ -11638,6 +11639,8 @@ static int calibrateGpuCore(const CalibrationProbe& pr, gpu::MachineProfile& out
         std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
         out.created_utc = ts;
     }
+    out.engine        = std::string(PTM_BUILD_VERSION) + " @ " + PTM_BUILD_GIT_SHA;
+    out.pass_complete = 1;   // both probes ran and the fit succeeded
 
     std::cout << "[calibrate-gpu] two-point: wall(" << pr.probe_steps_1 << ")=" << wall1
               << "s wall(" << pr.probe_steps_2 << ")=" << wall2 << "s => per-step="
@@ -11762,7 +11765,8 @@ static void ensureGpuCalibrated(const thermal::Config& config,
 
     // (4) A profile named by PTM_MACHINE_PROFILE. A grid mismatch uses the
     //     conservative ceiling and leaves the file unchanged. A missing or
-    //     unreadable file is created by the probe below.
+    //     unreadable file leads to the probe below, which, like every in-run
+    //     probe, writes only the grid cache beside that path.
     const char* explicit_profile = std::getenv("PTM_MACHINE_PROFILE");
     const bool  has_explicit = explicit_profile && explicit_profile[0] != '\0';
     if (has_explicit) {
@@ -11859,23 +11863,21 @@ static void ensureGpuCalibrated(const thermal::Config& config,
         return;
     }
 
-    // Apply the new ceiling and save it to the grid cache and the profile
+    // Apply the new ceiling and save it to the grid cache. The host profile is
+    // not written: only `--calibrate-gpu` writes it.
     setDispatchCeilingOverride(out.max_timesteps_per_dispatch);
     g_calibrated_key = key;
 
-    std::string cache_file = gpu::calibCacheFileForGrid(n_layers, dz_min,
-                                                        dt_worst_s, kappa, ibatch);
-    bool saved_cache = !cache_file.empty() && gpu::saveMachineProfile(out, cache_file);
-    std::string default_path = has_explicit ? std::string(explicit_profile)
-                                            : std::string("");
-    bool saved_default = gpu::saveMachineProfile(out, default_path);
+    std::string cache_file;
+    const bool saved_cache = gpu::saveAutoCalibration(out, n_layers, dz_min, dt_worst_s,
+                                                      kappa, ibatch, cache_file);
 
     std::cout << "[auto-calibrate] representative ceiling = "
               << out.max_timesteps_per_dispatch << " timesteps/dispatch (per-step "
               << out.kernel_ms_per_step_per_batch << " ms, keeps one dispatch under "
               << out.safe_dispatch_ceiling_s << " s)"
               << (saved_cache ? "" : " [cache write skipped]")
-              << (saved_default ? "" : " [profile write skipped]") << "\n";
+              << "; host profile unchanged\n";
 }
 
 /**
@@ -18422,7 +18424,9 @@ void printBanner() {
  * max_timesteps_per_dispatch = floor(ceiling_s / per_step), clamped to
  * safety_factor times the conservative default. The profile goes to
  * --profile-out if given, otherwise to $PTM_MACHINE_PROFILE or
- * ~/.ptm3d/machine_profile.json.
+ * ~/.ptm3d/machine_profile.json. This command is the only writer of that
+ * file. A previous file is kept as "<path>.bak-<UTC time stamp>", and the new
+ * one records the engine and the probe grid.
  *
  * @param argc  Argument count
  * @param argv  Arguments. Probe settings: --batch-size, --n-layers,
@@ -18521,13 +18525,18 @@ static int runGpuCalibration(int argc, char** argv) {
     int rc = calibrateGpuCore(pr, p);
     if (rc != 0) return rc;
 
-    if (!gpu::saveMachineProfile(p, profile_out)) {
+    std::string backup;
+    if (!gpu::saveHostMachineProfile(p, profile_out, backup)) {
         std::cerr << "[calibrate-gpu] FAILED to write profile.\n";
         return 5;
     }
     std::string where = profile_out.empty()
         ? gpu::machine_profile_detail::defaultProfilePath() : profile_out;
-    std::cout << "[calibrate-gpu] wrote profile to " << where << "\n";
+    std::cout << "[calibrate-gpu] wrote profile to " << where << " (engine "
+              << p.engine << "; generic probe grid n_layers=" << n_layers
+              << ", batch=" << batch_size << ", dt=" << dt_output_s << " s)\n";
+    if (!backup.empty())
+        std::cout << "[calibrate-gpu] previous profile kept as " << backup << "\n";
     return 0;
 }
 #endif  // PTM_GPU_OPENCL
