@@ -214,6 +214,9 @@ jobs:
       - name: Config parity (Python layer vs config_parser.cpp)
         run: python3 src/python/tests/test_config_parity.py
 
+      - name: Config checks and YAML writer (ptm.config)
+        run: python3 src/python/tests/test_config.py
+
       # Figures and movies of synthetic runs on an Agg canvas: the files, the
       # provenance records, map coverage, and the refusals. The movie checks
       # need the export extra (imageio-ffmpeg).
