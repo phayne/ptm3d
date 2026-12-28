@@ -6,7 +6,8 @@ package reads the run directories it writes (:mod:`ptm.results` and
 emission over the visible disk for an observer (:mod:`ptm.observe`), launches
 the engine and parameter sweeps (:mod:`ptm.run` and :mod:`ptm.sweep`) or a
 detached job with a heartbeat and checked outputs (:mod:`ptm.jobs`), runs
-campaigns of such jobs with versioned gates (:mod:`ptm.campaign`), and
+campaigns of such jobs with versioned gates (:mod:`ptm.campaign`), states
+the size of a run before it runs (``ptm.estimate``, in :mod:`ptm.sizing`), and
 provides the ``ptm`` command (:mod:`ptm.cli`). :mod:`ptm.paths` locates the
 repository and the executables, and :mod:`ptm.engine_config` holds the
 configuration keys and defaults the engine reads. The distribution also
@@ -16,14 +17,15 @@ HORIZONS ephemerides and body configurations).
 
 __version__ = "0.6.0"
 
-__all__ = ["Results", "Sweep", "__version__", "campaign", "cli", "engine_config", "jobs",
-           "paths", "plots", "readers", "results", "run", "runs", "sweep"]
+__all__ = ["Results", "Sweep", "__version__", "campaign", "cli", "engine_config", "estimate",
+           "jobs", "paths", "plots", "readers", "results", "run", "runs", "sizing", "sweep"]
 
-_LAZY = {"Results": ("results", "Results"), "Sweep": ("sweep", "Sweep")}
+_LAZY = {"Results": ("results", "Results"), "Sweep": ("sweep", "Sweep"),
+         "estimate": ("sizing", "estimate")}
 
 
 def __getattr__(name):
-    """Import ``ptm.Results`` and ``ptm.Sweep`` on first access.
+    """Import ``ptm.Results``, ``ptm.Sweep`` and ``ptm.estimate`` on first access.
 
     ``import ptm`` therefore does not import numpy, and ``ptm.paths`` and
     ``ptm.engine_config`` work with no third-party package installed, which
@@ -36,8 +38,9 @@ def __getattr__(name):
 
     Returns
     -------
-    type
-        The class ``Results`` or ``Sweep``.
+    type or function
+        The class ``Results`` or ``Sweep``, or the function
+        :func:`ptm.sizing.estimate`.
 
     Raises
     ------

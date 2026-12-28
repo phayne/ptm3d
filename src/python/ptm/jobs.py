@@ -12,7 +12,9 @@ every output check passed. For an engine that writes the completion marker
 complete run by the engine the job launched (:func:`marker_support`). GPU jobs run one at a time per machine by
 default, with the engine's source recorded; a machine policy, when the
 machine has one, adds its rules (:mod:`ptm.gpu_admission`).
-:func:`gpu_admission` runs those checks without launching anything.
+:func:`gpu_admission` runs those checks without launching anything, and
+:func:`plan` computes the whole record and every refusal of a submit without
+launching anything or running a command of the machine policy.
 """
 
 from __future__ import annotations
@@ -47,7 +49,10 @@ __all__ = [
     "Job",
     "JobRefused",
     "JobStatus",
+    "LAUNCH_KEYS",
+    "Plan",
     "Progress",
+    "Refusal",
     "STALL_MINUTES",
     "STATES",
     "attach",
@@ -59,6 +64,7 @@ __all__ = [
     "marker_support",
     "output_checks",
     "parse_progress",
+    "plan",
     "submit",
 ]
 
@@ -727,6 +733,282 @@ def _gpu_requests(cfg: Mapping[str, Any], args: Sequence[str]) -> List[str]:
     return found
 
 
+# --- plan: what submit would launch -------------------------------------------------
+
+#: Keys of the job record that :func:`submit` sets at launch, and a plan has not.
+LAUNCH_KEYS = ("job_id", "submitted_utc")
+
+
+@dataclass(frozen=True)
+class Refusal:
+    """One reason a job would not be launched.
+
+    Attributes
+    ----------
+    check : str
+        The check that refused it: ``'platform'``, ``'configuration'``,
+        ``'arguments'``, ``'output folder'``, ``'engine'``, ``'view factors'``
+        or ``'GPU admission'``.
+    message : str
+        Why, and what to change.
+    """
+
+    check: str
+    message: str
+
+
+@dataclass
+class Plan:
+    """What :func:`submit` would launch, computed by :func:`plan` without launching it.
+
+    Attributes
+    ----------
+    config : pathlib.Path
+        The configuration, resolved.
+    outdir : pathlib.Path
+        The output folder, resolved.
+    record : dict
+        The job record :func:`submit` would write, without the keys it sets
+        at launch (:data:`LAUNCH_KEYS`). After a refusal that stops the plan
+        early (no YAML mapping, no engine binary) it holds only the keys
+        computed before it.
+    refusals : list of Refusal
+        Every reason :func:`submit` would refuse the job, in the order it
+        checks them. Empty when it would launch.
+    warnings : list of str
+        The warnings :func:`submit` would give.
+    would_run : list of dict
+        Commands of the machine policy that :func:`submit` runs before the
+        launch of a GPU job and a plan does not: ``role`` (``'monitor'`` or
+        ``'preflight'``), ``command`` and ``argv``. Their results can refuse
+        the job, so a plan without refusals is not a promise that it starts.
+    """
+
+    config: Path
+    outdir: Path
+    record: Dict[str, Any]
+    refusals: List[Refusal]
+    warnings: List[str]
+    would_run: List[Dict[str, Any]]
+
+    @property
+    def ok(self) -> bool:
+        """True if no check refuses the job."""
+        return not self.refusals
+
+    def command(self, output: Optional[Union[str, Path]] = None) -> str:
+        """The plan as the shell command :func:`command` renders for the job.
+
+        Parameters
+        ----------
+        output : str or pathlib.Path, optional
+            Output folder to write instead of the plan's own.
+
+        Returns
+        -------
+        str
+            One line for ``sh``.
+
+        Raises
+        ------
+        ValueError
+            If a refusal stopped the plan before the command was built.
+        """
+        if "argv" not in self.record:
+            raise ValueError("this plan has no command: "
+                             + "; ".join(r.message for r in self.refusals))
+        return command(self.record, output=output)
+
+    def as_dict(self) -> Dict[str, Any]:
+        """The plan as plain JSON types.
+
+        Returns
+        -------
+        dict
+            ``config``, ``outdir``, ``ok``, ``record``, ``refusals`` (each
+            ``{check, message}``), ``warnings``, ``would_run`` and
+            ``command`` (None when the plan has none).
+        """
+        return {"config": str(self.config), "outdir": str(self.outdir), "ok": self.ok,
+                "record": self.record,
+                "refusals": [{"check": r.check, "message": r.message} for r in self.refusals],
+                "warnings": list(self.warnings), "would_run": list(self.would_run),
+                "command": self.command() if "argv" in self.record else None}
+
+
+def plan(config: Union[str, Path], outdir: Union[str, Path], *,
+         exe: Optional[Union[str, Path]] = None, cwd: Optional[Union[str, Path]] = None,
+         extra_args: Sequence[str] = (), env: Optional[Mapping[str, str]] = None,
+         heartbeat_s: float = HEARTBEAT_S, stall_minutes: float = STALL_MINUTES,
+         machine_policy: Optional[Union[str, Path]] = None,
+         gpu_approval: Optional[str] = None,
+         user_settings: Optional[Union[str, Path]] = None) -> Plan:
+    """What :func:`submit` would launch and record, without launching anything.
+
+    The plan holds the job record :func:`submit` would write (the command,
+    the working folder, the engine's whole environment and its
+    ``engine_env:`` block as the engine will apply it, the engine binary
+    with the md5 of its shared libraries and the commit it was built from,
+    the configuration's SHA-256, every input file it names with its size
+    and SHA-256, each view-factor file checked against the mesh, and the GPU
+    admission of a GPU job), every refusal :func:`submit` would raise, and
+    its warnings. :func:`submit` builds its record with the same code, so
+    the two cannot differ except in the launch keys (:data:`LAUNCH_KEYS`).
+
+    Nothing is written under ``outdir``, no lock is taken, and no command of
+    a machine policy is run: the policy's monitor and preflight commands are
+    listed in :attr:`Plan.would_run` instead, and the record's ``gpu`` block
+    has no readings and no preflight results. The git and ``otool``/``ldd``
+    queries that identify the engine are run.
+
+    Parameters
+    ----------
+    config : str or pathlib.Path
+        YAML configuration.
+    outdir : str or pathlib.Path
+        Output folder of the run.
+    exe, cwd, extra_args, env, heartbeat_s, stall_minutes, machine_policy, gpu_approval, user_settings
+        As for :func:`submit`.
+
+    Returns
+    -------
+    Plan
+
+    Raises
+    ------
+    FileNotFoundError
+        If the configuration does not exist. A missing engine binary is a
+        refusal of the plan.
+    """
+    return _plan(config, outdir, exe=exe, cwd=cwd, extra_args=extra_args, env=env,
+                 heartbeat_s=heartbeat_s, stall_minutes=stall_minutes,
+                 machine_policy=machine_policy, gpu_approval=gpu_approval,
+                 user_settings=user_settings, launching=False)
+
+
+def _plan(config: Union[str, Path], outdir: Union[str, Path], *,
+          exe: Optional[Union[str, Path]], cwd: Optional[Union[str, Path]],
+          extra_args: Sequence[str], env: Optional[Mapping[str, str]],
+          heartbeat_s: float, stall_minutes: float,
+          machine_policy: Optional[Union[str, Path]], gpu_approval: Optional[str],
+          user_settings: Optional[Union[str, Path]], launching: bool) -> Plan:
+    """The plan of :func:`plan`, and of :func:`submit` with ``launching`` True.
+
+    When launching, the plan stops at the first refusal, so that no policy
+    command runs for a job that will not start, and the policy's monitor and
+    preflight commands are run.
+    """
+    import yaml
+    from . import gpu_admission as admission
+    config = Path(config).expanduser().resolve()
+    outdir = Path(outdir).expanduser().resolve()
+    record: Dict[str, Any] = {"schema": _SCHEMA}
+    refusals: List[Refusal] = []
+    notes: List[str] = []
+    would_run: List[Dict[str, Any]] = []
+    result = Plan(config, outdir, record, refusals, notes, would_run)
+
+    def refuse(check: str, message: str) -> bool:
+        """Note a refusal. True if the plan stops here."""
+        refusals.append(Refusal(check, message))
+        return launching
+
+    if not hasattr(os, "fork") and refuse(
+            "platform", "a detached job needs os.fork, which this platform lacks"):
+        return result
+    text = config.read_text()
+    cfg = yaml.safe_load(text)
+    if not isinstance(cfg, dict):
+        refuse("configuration", f"{config} does not hold a YAML mapping, so its GPU settings "
+                                f"and input files cannot be read")
+        return result
+    args = [str(a) for a in extra_args]
+    if any(a in ("--output", "--config") or a.startswith(("--output=", "--config="))
+           for a in args) and refuse(
+            "arguments", "extra_args names --output or --config. The job sets both, from "
+                         "outdir and config."):
+        return result
+    gpu = _gpu_requests(cfg, args)
+    if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())) and refuse(
+            "output folder", f"{outdir} is not an empty folder. A job writes into a folder "
+                             f"of its own, so that its outputs are not mixed with another "
+                             f"run's."):
+        return result
+    try:
+        exe, workdir = engine_run.resolve_engine(exe=exe, cwd=cwd, config=config)
+    except FileNotFoundError as exc:
+        refuse("engine", str(exc))
+        return result
+
+    passed, not_passed = engine_environment(extra=env)
+    effective, env_entries, env_notes = _resolve_engine_env(text, passed)
+    inputs = _input_files(cfg, config, workdir, effective)
+    notes += [f"{e['key']} = {e['value']!r} resolves to {e['path']}, which does not exist"
+              for e in inputs if e["status"] == "absent" and e["role"] != "view factors"]
+    radiation = (_truthy(_dotted(cfg, "radiation.enabled"))
+                 or "--radiation-exchange" in args)
+    try:
+        view_factors: List[Dict[str, Any]] = _check_view_factors(cfg, inputs, radiation)
+    except JobRefused as exc:
+        view_factors = [{"result": f"refused: {exc}"}]
+        if refuse("view factors", str(exc)):
+            return result
+    identity = engine_identity(exe, passed)
+    identity["completion_marker"] = marker_support(exe, identity.get("md5"))
+    identity["source"] = admission.engine_source(exe, _project_libraries(identity))
+    gpu_record: Dict[str, Any] = {"requested": False, "keys_read": list(_GPU_KEYS)}
+    if gpu:
+        try:
+            gpu_record = dict(admission.admit(
+                config, cfg, exe, gpu, libraries=_project_libraries(identity),
+                policy_path=machine_policy, approval=gpu_approval,
+                settings_path=user_settings, run_commands=launching, warn=False),
+                keys_read=list(_GPU_KEYS))
+        except JobRefused as exc:
+            gpu_record = {"requested": True, "requests": list(gpu),
+                          "keys_read": list(_GPU_KEYS), "refused": str(exc)}
+            if refuse("GPU admission", str(exc)):
+                return result
+        notes += [f"GPU job admitted with a warning: {w}"
+                  for w in gpu_record.get("engine_warnings", [])]
+        would_run += gpu_record.get("would_run", [])
+    elif gpu_approval is not None:
+        notes.append("gpu_approval is given for a CPU job and is not used")
+
+    from . import __file__ as package_init
+    record.update({
+        "host": socket.gethostname(),
+        "outdir": str(outdir),
+        "cwd": str(workdir),
+        "argv": engine_run.build_command(exe, config, cfg) + args + ["--output", str(outdir)],
+        "environment": {
+            "passed": passed,
+            "not_passed": not_passed,
+            "rule": ("the engine runs with these variables only: names starting "
+                     + ", ".join(ENGINE_ENV_PREFIXES) + ", the names "
+                     + ", ".join(ENGINE_ENV_NAMES) + ", and those given to submit"),
+        },
+        "engine_env": {"entries": env_entries, "notes": env_notes, "effective": effective},
+        "engine": identity,
+        "config": {"path": str(config), "size_bytes": config.stat().st_size,
+                   "sha256": _sha256(config)},
+        "inputs": inputs,
+        "view_factors": view_factors,
+        "gpu": gpu_record,
+        "radiation_enabled": radiation,
+        "heartbeat_s": float(heartbeat_s),
+        "stall_minutes": float(stall_minutes),
+        "supervisor": {"python": sys.executable,
+                       "ptm_package": str(Path(package_init).resolve().parent)},
+        "not_recorded": ["kernels and data the engine loads by default without a "
+                         "configuration key", "libraries the engine opens itself at "
+                         "run time"],
+    })
+    # The record as job.json will hold it: JSON types only
+    result.record = json.loads(json.dumps(record, default=str))
+    return result
+
+
 # --- submit -------------------------------------------------------------------
 
 def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[str] = None,
@@ -744,7 +1026,8 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
     environment and its ``engine_env:`` block as the engine will apply it,
     the engine binary with the md5 of its shared libraries, the SHA-256 of
     the configuration and of every input file it names, and each view-factor
-    file checked against the mesh. A supervisor process then starts in a new
+    file checked against the mesh: the record :func:`plan` computes, plus
+    the job id and the submit time. A supervisor process then starts in a new
     session, runs the engine with ``--output outdir`` and writes the
     heartbeat. Engine stdout and stderr go to ``outdir/engine.log``.
 
@@ -808,89 +1091,27 @@ def submit(config: Union[str, Path], outdir: Union[str, Path], host: Optional[st
         For each input file the configuration names that does not exist, and
         for a GPU job whose engine source is dirty, rebuilt or unknown.
     """
-    import yaml
     if host is not None:
         raise NotImplementedError("jobs on another host are not supported yet. Submit on "
                                   "the machine that is to run the engine.")
-    if not hasattr(os, "fork"):
-        raise JobRefused("a detached job needs os.fork, which this platform lacks")
-    config = Path(config).expanduser().resolve()
-    outdir = Path(outdir).expanduser().resolve()
-    text = config.read_text()
-    cfg = yaml.safe_load(text)
-    if not isinstance(cfg, dict):
-        raise JobRefused(f"{config} does not hold a YAML mapping, so its GPU settings and "
-                         f"input files cannot be read")
-    args = [str(a) for a in extra_args]
-    if any(a in ("--output", "--config") or a.startswith(("--output=", "--config="))
-           for a in args):
-        raise JobRefused("extra_args names --output or --config. The job sets both, from "
-                         "outdir and config.")
-    gpu = _gpu_requests(cfg, args)
-    if outdir.exists() and (not outdir.is_dir() or any(outdir.iterdir())):
-        raise JobRefused(f"{outdir} is not an empty folder. A job writes into a folder of "
-                         f"its own, so that its outputs are not mixed with another run's.")
-
-    exe, workdir = engine_run.resolve_engine(exe=exe, cwd=cwd, config=config)
-    passed, not_passed = engine_environment(extra=env)
-    effective, env_entries, env_notes = _resolve_engine_env(text, passed)
-    inputs = _input_files(cfg, config, workdir, effective)
-    for entry in inputs:
-        if entry["status"] == "absent" and entry["role"] != "view factors":
-            warnings.warn(f"{entry['key']} = {entry['value']!r} resolves to "
-                          f"{entry['path']}, which does not exist", stacklevel=2)
-    radiation = (_truthy(_dotted(cfg, "radiation.enabled"))
-                 or "--radiation-exchange" in args)
-    view_factors = _check_view_factors(cfg, inputs, radiation)
-    identity = engine_identity(exe, passed)
-    identity["completion_marker"] = marker_support(exe, identity.get("md5"))
-    gpu_record: Dict[str, Any] = {"requested": False, "keys_read": list(_GPU_KEYS)}
-    if gpu:
-        from . import gpu_admission as admission
-        gpu_record = dict(admission.admit(
-            config, cfg, exe, gpu, libraries=_project_libraries(identity),
-            policy_path=machine_policy, approval=gpu_approval,
-            settings_path=user_settings), keys_read=list(_GPU_KEYS))
-    elif gpu_approval is not None:
-        warnings.warn("gpu_approval is given for a CPU job and is not used", stacklevel=2)
-
-    argv = engine_run.build_command(exe, config, cfg) + args + ["--output", str(outdir)]
+    planned = _plan(config, outdir, exe=exe, cwd=cwd, extra_args=extra_args, env=env,
+                    heartbeat_s=heartbeat_s, stall_minutes=stall_minutes,
+                    machine_policy=machine_policy, gpu_approval=gpu_approval,
+                    user_settings=user_settings, launching=True)
+    for note in planned.warnings:
+        warnings.warn(note, stacklevel=2)
+    if planned.refusals:
+        first = planned.refusals[0]
+        if first.check == "engine":
+            raise FileNotFoundError(first.message)
+        raise JobRefused(first.message)
+    outdir = planned.outdir
     job_dir = outdir / JOB_DIR
     job_dir.mkdir(parents=True)
-    from . import __file__ as package_init
-    record = {
-        "schema": _SCHEMA,
-        "job_id": uuid.uuid4().hex[:12],
-        "submitted_utc": _utc(),
-        "host": socket.gethostname(),
-        "outdir": str(outdir),
-        "cwd": str(workdir),
-        "argv": argv,
-        "environment": {
-            "passed": passed,
-            "not_passed": not_passed,
-            "rule": ("the engine runs with these variables only: names starting "
-                     + ", ".join(ENGINE_ENV_PREFIXES) + ", the names "
-                     + ", ".join(ENGINE_ENV_NAMES) + ", and those given to submit"),
-        },
-        "engine_env": {"entries": env_entries, "notes": env_notes, "effective": effective},
-        "engine": identity,
-        "config": {"path": str(config), "size_bytes": config.stat().st_size,
-                   "sha256": _sha256(config)},
-        "inputs": inputs,
-        "view_factors": view_factors,
-        "gpu": gpu_record,
-        "radiation_enabled": radiation,
-        "heartbeat_s": float(heartbeat_s),
-        "stall_minutes": float(stall_minutes),
-        "supervisor": {"python": sys.executable,
-                       "ptm_package": str(Path(package_init).resolve().parent)},
-        "not_recorded": ["kernels and data the engine loads by default without a "
-                         "configuration key", "libraries the engine opens itself at "
-                         "run time"],
-    }
+    record = dict(planned.record, job_id=uuid.uuid4().hex[:12], submitted_utc=_utc())
     _write_json(job_dir / "job.json", record)
 
+    from . import __file__ as package_init
     # The supervisor imports this same copy of ptm, whatever else is installed
     sup_env = dict(os.environ)
     package_parent = str(Path(package_init).resolve().parent.parent)

@@ -803,12 +803,16 @@ def _source_problem(src: Mapping[str, Any], exe: Path) -> Optional[str]:
 def admit(config: Path, cfg: Mapping[str, Any], exe: Path, requests: Sequence[str],
           libraries: Sequence[str] = (), policy_path: Optional[Union[str, Path]] = None,
           approval: Optional[str] = None, settings_path: Optional[Union[str, Path]] = None,
-          clock: Callable[[], float] = time.time) -> Dict[str, Any]:
+          clock: Callable[[], float] = time.time, run_commands: bool = True,
+          warn: bool = True) -> Dict[str, Any]:
     """Every check of a GPU job before its launch, in order. Takes no lock and starts no engine.
 
     In order: the user settings, the machine policy (absent, or valid), the
     GPU locks, the policy's idle time, the engine's source, the approval
-    note, the policy's monitor and its preflight commands.
+    note, the policy's monitor and its preflight commands. With
+    ``run_commands`` False the monitor and the preflight commands are not
+    run: the record lists each as ``would run`` with its command, and the
+    checks that need their results are not made.
 
     Parameters
     ----------
@@ -831,11 +835,17 @@ def admit(config: Path, cfg: Mapping[str, Any], exe: Path, requests: Sequence[st
         User settings. Default :data:`DEFAULT_SETTINGS`.
     clock : callable, optional
         Present time [s since the epoch], for the idle-time rule.
+    run_commands : bool, optional
+        Run the policy's monitor and preflight commands. Default True.
+    warn : bool, optional
+        Warn about the engine's source. Default True. The text is in
+        ``engine_warnings`` either way.
 
     Returns
     -------
     dict
-        The ``gpu`` block of the job record.
+        The ``gpu`` block of the job record. With ``run_commands`` False it
+        also holds ``would_run``, the commands not run.
 
     Raises
     ------
@@ -846,7 +856,7 @@ def admit(config: Path, cfg: Mapping[str, Any], exe: Path, requests: Sequence[st
     -----
     UserWarning
         When the engine's source is dirty, rebuilt or unknown and no policy
-        refuses it.
+        refuses it, unless ``warn`` is False.
     """
     settings = load_settings(settings_path)
     policy = _policy_for_job(policy_path, settings)
@@ -866,18 +876,29 @@ def admit(config: Path, cfg: Mapping[str, Any], exe: Path, requests: Sequence[st
                          f"engine for GPU jobs (refuse_dirty_engine).")
     if problem:
         engine_warnings.append(problem)
-        warnings.warn(f"GPU job admitted with a warning: {problem}", stacklevel=3)
+        if warn:
+            warnings.warn(f"GPU job admitted with a warning: {problem}", stacklevel=3)
     if approval is not None and not str(approval).strip():
         raise JobRefused("the approval note is empty. Give who approved the job and when, "
                          "or no note.")
     temps = None
+    would_run: List[Dict[str, Any]] = []
     if policy is not None and policy.monitor is not None:
-        try:
-            temps = read_temperatures(policy)
-        except MonitorError as exc:
-            raise JobRefused(f"the temperature monitor of the machine policy cannot be read, "
-                             f"so the GPU job is not launched: {exc}") from None
-    preflight = [] if policy is None else _preflight(policy, config)
+        if not run_commands:
+            would_run.append({"role": "monitor", "command": policy.monitor,
+                              "argv": _argv(policy.monitor)})
+        else:
+            try:
+                temps = read_temperatures(policy)
+            except MonitorError as exc:
+                raise JobRefused(f"the temperature monitor of the machine policy cannot be "
+                                 f"read, so the GPU job is not launched: {exc}") from None
+    preflight: List[Dict[str, Any]] = []
+    if policy is not None and not run_commands:
+        would_run += [{"role": "preflight", "command": c, "argv": _argv(c, config)}
+                      for c in policy.preflight]
+    elif policy is not None:
+        preflight = _preflight(policy, config)
     devices = {}
     for section in ("thermal", "radiation", "illumination"):
         block = cfg.get(section)
@@ -893,7 +914,7 @@ def admit(config: Path, cfg: Mapping[str, Any], exe: Path, requests: Sequence[st
         limit_note = "approval note given: no time limit"
     else:
         limit_note = f"no approval note: the job is stopped after {limit_h} h"
-    return {
+    out = {
         "requested": True,
         "requests": list(requests),
         "machine_policy": None if policy is None else policy.as_dict(),
@@ -915,6 +936,9 @@ def admit(config: Path, cfg: Mapping[str, Any], exe: Path, requests: Sequence[st
         "time_limit_h": limit_h,
         "time_limit_note": limit_note,
     }
+    if not run_commands:
+        out["would_run"] = would_run
+    return out
 
 
 # --- the watch while the engine runs ----------------------------------------------------------
