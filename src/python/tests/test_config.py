@@ -454,16 +454,21 @@ def test_loads_reads_scalars_as_the_engine_does():
         assert config.loads(config.dumps({"x": text}, header="")) == {"x": text}, text
 
 
-def _engine_env_names():
+def _engine_env_names(production_only=False):
     """Names of the environment variables the engine's C++ sources read or set.
 
     Every ``getenv("NAME")`` call and every ``"PTM_..."`` literal (names read
-    through a helper such as ``envTristateFlag``) under ``src/cpp``.
+    through a helper such as ``envTristateFlag``) under ``src/cpp``. With
+    ``production_only``, sources of test and standalone tools are skipped
+    (``test_*`` files, ``bowl_crater_ptm.cpp``, ``gpu_spmv_escalation.cpp``).
     """
     import re
     names = set()
     for path in (REPO_ROOT / "src" / "cpp").rglob("*"):
         if path.suffix not in (".cpp", ".h", ".hpp", ".cl"):
+            continue
+        if production_only and (path.name.startswith("test_") or path.name in (
+                "bowl_crater_ptm.cpp", "gpu_spmv_escalation.cpp")):
             continue
         text = path.read_text(errors="replace")
         names.update(re.findall(r'getenv\("([A-Za-z0-9_]+)"\)', text))
@@ -471,13 +476,19 @@ def _engine_env_names():
     return names
 
 
+def _env_severity(name, value="1"):
+    """``(severity, message, action)`` of the one issue for ``engine_env.<name>``."""
+    issues = config.validate({"engine_env": {name: value}})
+    assert [i.key for i in issues] == [f"engine_env.{name}"], issues
+    return issues[0].severity, issues[0].message, issues[0].action
+
+
 def test_engine_env_view_factor_variables():
     """An ``engine_env`` variable of the view-factor and radiation families is an
-    error with the same "not offered in setup" message as the config keys; any
-    other variable is a warning that it is not checked. The families are taken
-    from the engine's own environment reads: every exact name is read by the
-    engine, every prefix matches a name it reads, and every name it reads that
-    falls in a family is refused.
+    error with the same "not offered in setup" message as the config keys. The
+    families are taken from the engine's own environment reads: every exact name
+    is read by the engine, every prefix matches a name it reads, and every name it
+    reads that falls in a family is refused.
     """
     engine_names = _engine_env_names()
     for name in config.ENGINE_ENV_VF_NAMES:
@@ -496,21 +507,62 @@ def test_engine_env_view_factor_variables():
         issue = issues[f"engine_env.{name}"][0]
         assert issue.severity == "error", issue
         assert "not offered in setup" in issue.message and "Remove" in issue.action, issue
+        assert "view factors" in issue.message or "view-factor" in issue.message, issue
     # The value does not matter: many of these are read as set / not set
     for value in ("0", "", None, 0):
         assert [i.severity for i in config.validate(
             {"engine_env": {"PTM_HMATRIX_VF_REPLACE": value}})] == ["error"], value
-    # Any other variable is a warning: free-form, not checked
-    other = config.validate({"engine_env": {"PTM_ILLUM_HORIZON_CULL": "0"}})
-    assert [(i.key, i.severity) for i in other] == [
-        ("engine_env.PTM_ILLUM_HORIZON_CULL", "warning")], other
-    assert "not checked" in other[0].message, other
-    # What the engine skips with a warning is reported too
-    skipped = _by_key(config.validate({"engine_env": {"PTM_A": {"x": 1}}}))
-    assert skipped["engine_env.PTM_A"][0].severity == "warning"
-    assert "skips" in skipped["engine_env.PTM_A"][0].message, skipped
     not_map = config.validate({"engine_env": ["PTM_A=1"]})
     assert [(i.key, i.severity) for i in not_map] == [("engine_env", "warning")], not_map
+
+
+def test_engine_env_allowlist():
+    """``engine_env`` is an allowlist. PTM_ILLUM_* and the log, dump and performance
+    variables are warnings that they are not checked; every other PTM_* name is an
+    error (not offered in setup), whether the engine reads it or not; a name
+    outside PTM_* is a warning. Every allowlisted name is read by the engine's
+    production sources and lies outside the view-factor families.
+    """
+    production = _engine_env_names(production_only=True)
+    assert config.ENGINE_ENV_WARN_PREFIXES == ("PTM_ILLUM_",), config.ENGINE_ENV_WARN_PREFIXES
+    assert any(n.startswith("PTM_ILLUM_") for n in production)
+    allowed = set(config.ENGINE_ENV_WARN_NAMES)
+    assert len(allowed) == len(config.ENGINE_ENV_WARN_NAMES)
+    for name in sorted(allowed):
+        assert name in production, name
+        assert not (name in config.ENGINE_ENV_VF_NAMES
+                    or name.startswith(config.ENGINE_ENV_VF_PREFIXES)), name
+        assert not name.startswith(config.ENGINE_ENV_WARN_PREFIXES), name
+        severity, message, _ = _env_severity(name)
+        assert severity == "warning" and "not checked" in message, (name, message)
+    for name in ("PTM_LOG_GPU_DISPATCH", "PTM_TIMING_JSON", "PTM_DUMP_SEED",
+                 "PTM_ENERGY_LEDGER", "PTM_MAX_TIMESTEPS_PER_DISPATCH",
+                 "PTM_RAD_POOL_BATCH_BUDGET_MB"):
+        assert name in allowed, name
+    for name in sorted(n for n in production if n.startswith("PTM_ILLUM_")):
+        severity, message, _ = _env_severity(name, "0")
+        assert severity == "warning" and "not checked" in message, (name, message)
+    # Every other PTM_ name the engine reads, and one it does not, is an error
+    others = sorted(n for n in _engine_env_names() if n.startswith("PTM_")
+                    and n not in allowed and not n.startswith("PTM_ILLUM_"))
+    for name in others + ["PTM_NOT_A_VARIABLE"]:
+        severity, message, action = _env_severity(name)
+        assert severity == "error", (name, message)
+        assert "not offered in setup" in message and "Remove" in action, (name, message)
+    for name in ("PTM_SEED_SEASONAL", "PTM_RAD_SKIP_EQ_STEPS", "PTM_BEAM_SOLAR",
+                 "PTM_LEGACY_RADIOSITY_STATIC_ALBEDO", "PTM_ALLOW_KIRCHHOFF_VIOLATION",
+                 "PTM_EQ_WITH_INDIRECT", "PTM_COUPLING_MODE", "PTM_FLUX_REPLAY",
+                 "PTM_RAD_ITER_TRACE", "PTM_SENTINEL_DIR", "PTM_RAM_ILLUM_MAX_GB"):
+        assert name in others, name
+    # A name outside PTM_ is a warning; the engine skips a non-scalar value
+    severity, message, _ = _env_severity("OMP_NUM_THREADS", "4")
+    assert severity == "warning" and "not checked" in message, message
+    skipped = _by_key(config.validate({"engine_env": {"OTHER": {"x": 1}}}))
+    assert skipped["engine_env.OTHER"][0].severity == "warning"
+    assert "skips" in skipped["engine_env.OTHER"][0].message, skipped
+    # The name decides, whatever the value: a PTM_ name off the list is refused
+    assert _env_severity("PTM_A", {"x": 1})[0] == "error"
+    assert _env_severity("PTM_SEED_SEASONAL", None)[0] == "error"
 
 
 def test_engine_reads_scalars_as_yaml_cpp():
@@ -729,10 +781,49 @@ def test_review_round_cases():
     assert "NaN" in action and "< 0" not in action, action
 
 
+def test_recheck_round_cases():
+    """chi, rhod and cp0 point to constant_thermal_inertia, which sets them
+    together with kd = ks (rhos has no key at all); radiance_prune_eps, as a key
+    or as PTM_RADIANCE_PRUNE_EPS, says the engine only logs it and the offline
+    assembler applies it; a list item of the wrong type names the type with its
+    article; a null view_factor_file is one error, not also a warning.
+    """
+    cfg = dict(MOON, thermophysical={"chi": 2.7, "rhod": 1800, "cp0": 600, "rhos": 1100})
+    issues = _by_key(config.validate(cfg))
+    for name in ("chi", "rhod", "cp0"):
+        action = issues[f"thermophysical.{name}"][0].action
+        for part in ("thermophysical.constant_thermal_inertia", "chi = 0", "rhod = rhos",
+                     "kd = ks", "constant cp", "together"):
+            assert part in action, (name, part, action)
+    rhos = issues["thermophysical.rhos"][0].action
+    assert "no key" in rhos and "constant_thermal_inertia" not in rhos, rhos
+    surface = _by_key(config.validate(dict(MOON, generic_body={"surface": {"cp0": 600}})))
+    assert "constant_thermal_inertia" in surface["generic_body.surface.cp0"][0].action, surface
+
+    prune = config.validate({"radiation": {"radiance_prune_eps": 0.5}})
+    assert [(i.key, i.severity) for i in prune] == [("radiation.radiance_prune_eps", "error")]
+    env = config.validate({"engine_env": {"PTM_RADIANCE_PRUNE_EPS": "0.5"}})
+    assert [i.severity for i in env] == ["error"], env
+    for issue in (prune[0], env[0]):
+        assert "only logs" in issue.message and "offline assembler" in issue.message, issue
+        assert "not offered in setup" in issue.message, issue
+
+    ids = _by_key(config.validate({"thermal": {"gpu_device_ids": ["x"]},
+                                   "output": {"map_depths_m": ["x"]}}))
+    assert ids["thermal.gpu_device_ids"][0].action == "Make every item a 32-bit integer.", ids
+    assert ids["output.map_depths_m"][0].action == "Make every item a number.", ids
+    for issue in config.validate({"thermal": {"gpu_device_ids": [1.5]}}):
+        assert " a int" not in issue.message + issue.action, issue
+
+    null = config.validate({"radiation": {"view_factor_file": None}})
+    assert [(i.key, i.severity) for i in null] == [("radiation.view_factor_file", "error")], null
+
+
 def test_policy_constants():
     """The two policy choices are one constant each, and switching either one
-    changes the verdict as named: material keys under thermophysical: block, and
-    a listed view-factor key may be raised above its default.
+    changes the verdict as named: material keys under thermophysical: block (a
+    use_default_<k> key, which sets nothing, stays a warning), and a listed
+    view-factor key may be raised above its default.
     """
     assert config.PLAIN_MATERIAL_KEY_SEVERITY == "warning"
     assert config.VF_KEYS_ALLOWED_ABOVE_DEFAULT == ()
@@ -745,6 +836,10 @@ def test_policy_constants():
         config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = ("radiation.max_neighbors",)
         assert {(i.key, i.severity) for i in config.validate(cfg)} == {
             ("thermophysical.albedo", "error")}
+        # A use_default_<k> key sets nothing and stays a warning
+        both = dict(MOON, thermophysical={"albedo": 0.12, "use_default_ks": False})
+        assert {(i.key, i.severity) for i in config.validate(both)} == {
+            ("thermophysical.albedo", "error"), ("thermophysical.use_default_ks", "warning")}
         lower = config.validate({"radiation": {"max_neighbors": 100}})
         assert [(i.key, i.severity) for i in lower] == [("radiation.max_neighbors", "error")]
     finally:
@@ -765,6 +860,7 @@ TESTS = [
     test_dumps_and_loads_refuse_what_they_cannot_represent,
     test_loads_reads_scalars_as_the_engine_does,
     test_engine_env_view_factor_variables,
+    test_engine_env_allowlist,
     test_engine_reads_scalars_as_yaml_cpp,
     test_albedo_pointer_names_the_albedo_map,
     test_qb_pointer_depends_on_the_value,
@@ -773,6 +869,7 @@ TESTS = [
     test_exchange_selection_and_view_factor_file,
     test_null_values_and_quoted_batch_sizes,
     test_review_round_cases,
+    test_recheck_round_cases,
     test_policy_constants,
 ]
 

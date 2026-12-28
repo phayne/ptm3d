@@ -186,12 +186,21 @@ class Issue:
 #: Severity of a material key (albedo, emissivity, ks, ...) under
 #: thermophysical:, which the engine does not read. "warning": the run goes
 #: ahead without the value; "error": the config is refused until the key is
-#: removed or moved.
+#: removed or moved. A use_default_<k> key, which sets no value, is a warning
+#: under either choice.
 PLAIN_MATERIAL_KEY_SEVERITY = "warning"
 
 #: View-factor keys of :data:`VF_METHOD_KEYS` that may be set above their
-#: engine default without an error (for example "radiation.max_neighbors",
-#: which keeps more partners per facet). Empty: any change is an error.
+#: engine default without an error. Empty: any change is an error. From the
+#: header comments in config_parser.h (RadiationParams), raising a key makes
+#: the view factors more accurate for max_neighbors and min_neighbors (more
+#: partners kept per facet), captured_energy_target (a larger share of each
+#: facet's radiative potential captured), nearfield_quadrature_order (more
+#: sample points per near pair; the engine stops above 8),
+#: nearfield_window_factor (more pairs treated as near), aca_max_rank and
+#: mc_rays_per_face; LESS accurate for aca_tolerance (looser compression) and
+#: radiance_prune_eps (more pruning); and no different for hmatrix_threads.
+#: The bool keys are never "raised".
 VF_KEYS_ALLOWED_ABOVE_DEFAULT: Tuple[str, ...] = ()
 
 # ------------------------------------------------------------------------------
@@ -247,6 +256,67 @@ _VF_NOT_OFFERED = "not offered in setup: standard sparse view factors only"
 ENGINE_ENV_VF_PREFIXES = ("PTM_HMATRIX_", "PTM_VF_", "PTM_MC_", "PTM_VFGATE_INJECT_")
 ENGINE_ENV_VF_NAMES = ("PTM_RADIANCE_PRUNE_EPS", "PTM_EXCHANGE_SELECTION", "PTM_RAD_EMISSIVITY")
 
+#: engine_env is an allowlist. A PTM_ variable is offered in setup (a warning
+#: that it is not checked) only when it is an illumination option (prefix
+#: below) or in :data:`ENGINE_ENV_WARN_NAMES`; any other PTM_ name is an error.
+ENGINE_ENV_WARN_PREFIXES = ("PTM_ILLUM_",)
+
+#: Log, dump and performance variables, each from its getenv site in the
+#: engine's production sources (paths under src/cpp), where the site only
+#: prints, writes a diagnostic file, or sizes the work:
+#:   log:  PTM_LOG_GPU_DISPATCH (gpu/gpu_dispatch_log.h:25), PTM_LOG_GPU_KERNEL_MEM
+#:         (gpu/thermal_opencl.cpp:2207), PTM_LOG_GPU_RAYHASH and PTM_LOG_PRIMARY_VIS_HASH
+#:         (illumination/illumination_model.cpp:7270, 6267), PTM_LOG_SUBDISPATCH
+#:         (gpu/thermal_opencl.cpp:408), PTM_EMBREE_VERBOSE (illumination/embree_isa_report.h:101),
+#:         PTM_RAD_COST_REPORT (radiation/radiation_exchange.cpp:295), PTM_PRIMARY_DISK_STATS
+#:         (illumination_model.cpp:5837), PTM_TIMING_JSON (main/run_timing.h:63),
+#:         PTM_EQ_CERTIFICATE (thermal/eq_certificate.cpp:23, "changes no solver state"),
+#:         PTM_RHO_ADVISORY (main/ptm_thermal_sim.cpp:25655), PTM_BEAM_VF_AUDIT
+#:         (radiation_exchange.cpp:4058, "Diagnostic only");
+#:   dump: PTM_DUMP_* below (ptm_thermal_sim.cpp:6212-11229 and 24123-28052,
+#:         thermal/eq_seed.cpp:806, radiation_exchange.cpp:903), PTM_BVH_DUMP_DIR and
+#:         PTM_BVH_DUMP_PRIMS (gpu/bvh_opencl.cpp:469), PTM_CADENCE_DELTA_DUMP
+#:         (ptm_thermal_sim.cpp:22921), PTM_SOLAR_CHORD_DUMP (illumination_model.cpp:4772,
+#:         "results unchanged"), PTM_INDIRECT_SERIES_OUT and PTM_INDIRECT_SERIES_LATEST
+#:         (ptm_thermal_sim.cpp:27657, 7469), PTM_ENERGY_LEDGER (ptm_thermal_sim.cpp:21945,
+#:         "products unchanged");
+#:   performance: PTM_GPU_DISPATCH_TARGET_S, PTM_MAX_TIMESTEPS_PER_DISPATCH,
+#:         PTM_NO_AUTO_CALIBRATE, PTM_MACHINE_PROFILE and PTM_VRAM_PROFILE, which size the
+#:         GPU thermal launches ("the launch sizes change no computed value",
+#:         thermal_opencl.cpp:389), PTM_RAD_POOL_BATCH_BUDGET_MB (radiation_exchange.cpp:86,
+#:         "Results are unaffected"; no warm start between batches, :1560),
+#:         PTM_RAD_RERUN_MAX_GPUS (ptm_thermal_sim.cpp:25829, device count of the
+#:         re-thermal), PTM_SOLAR_CHORD_PROFILE (illumination_model.cpp:4777, "Results are
+#:         unchanged").
+#: Left out on reading their sites, so errors: PTM_RAD_ITER_TRACE(_FULL) (a check every
+#: iteration moves the stopping point, gpu/radiosity_opencl.cpp:1874), PTM_SENTINEL_DIR
+#: (AA_OFF turns Anderson acceleration off), PTM_RAM_ILLUM_MAX_GB (switches to the
+#: streamed thermal path), PTM_STRIDE_EXPORT_MAX_GB and PTM_RADIOSITY_CHUNK_NNZ (test
+#: options that force another path), PTM_GPU_MIN_VRAM_MARGIN_GIB (its policy can move
+#: work off the GPU pool), PTM_OPENCL_DEVICE_TYPE (an OpenCL CPU device),
+#: PTM_PRIMARY_DISK_REUSE_VERIFY and PTM_GPU_POWER_PROBE_FILE (test hooks).
+ENGINE_ENV_WARN_NAMES = (
+    "PTM_LOG_GPU_DISPATCH", "PTM_LOG_GPU_KERNEL_MEM", "PTM_LOG_GPU_RAYHASH",
+    "PTM_LOG_PRIMARY_VIS_HASH", "PTM_LOG_SUBDISPATCH", "PTM_EMBREE_VERBOSE",
+    "PTM_RAD_COST_REPORT", "PTM_PRIMARY_DISK_STATS", "PTM_TIMING_JSON",
+    "PTM_EQ_CERTIFICATE", "PTM_RHO_ADVISORY", "PTM_BEAM_VF_AUDIT",
+    "PTM_DUMP_ABSORBED", "PTM_DUMP_EQ_LUNATION_MEAN", "PTM_DUMP_EQ_LUNATIONS",
+    "PTM_DUMP_EQ_SEED", "PTM_DUMP_QIND_SERIES", "PTM_DUMP_REFLIR",
+    "PTM_DUMP_SEASONAL_TABLE", "PTM_DUMP_SEED", "PTM_DUMP_SEED_ALL", "PTM_DUMP_STATE_ET",
+    "PTM_DUMP_VF_ROWSUMS", "PTM_BVH_DUMP_DIR", "PTM_BVH_DUMP_PRIMS",
+    "PTM_CADENCE_DELTA_DUMP", "PTM_SOLAR_CHORD_DUMP", "PTM_INDIRECT_SERIES_OUT",
+    "PTM_INDIRECT_SERIES_LATEST", "PTM_ENERGY_LEDGER",
+    "PTM_GPU_DISPATCH_TARGET_S", "PTM_MAX_TIMESTEPS_PER_DISPATCH", "PTM_NO_AUTO_CALIBRATE",
+    "PTM_MACHINE_PROFILE", "PTM_VRAM_PROFILE", "PTM_RAD_POOL_BATCH_BUDGET_MB",
+    "PTM_RAD_RERUN_MAX_GPUS", "PTM_SOLAR_CHORD_PROFILE",
+)
+
+#: How radiance_prune_eps acts, for its config key and for PTM_RADIANCE_PRUNE_EPS
+#: (config_parser.h, radiance_prune_eps; ptm_thermal_sim.cpp:19100).
+_PRUNE_TEXT = ("sets radiance-weighted view-factor pruning, which the engine only logs: "
+               "the offline assembler (tools/vf_referee/assemble_vf.py) applies it when "
+               "the run scripts pass it as PTM_RADIANCE_PRUNE_EPS")
+
 #: Material keys that sit under thermophysical: in some configs. The engine
 #: reads them only under generic_body.surface (warnUnreadThermophysicalKeys in
 #: config_parser.cpp). For a built-in body: the key that sets each one and the
@@ -264,6 +334,11 @@ _PLAIN_THERMOPHYSICAL = {
     "cp0": None,
     "chi": None,
 }
+
+#: Properties with no key of their own that thermophysical.constant_thermal_inertia
+#: sets, all together (ptm_thermal_sim.cpp:20539-20562): chi = 0, rhod = rhos,
+#: kd = ks, cp0 = TI^2 / (ks rhos) with the cp(T) polynomial emptied.
+_SET_BY_CONSTANT_TI = ("chi", "rhod", "cp0")
 
 #: generic_body.surface keys and their property name (the same table).
 _SURFACE_PROPERTY = {f"generic_body.surface.{k}": k for k in _PLAIN_THERMOPHYSICAL}
@@ -497,8 +572,9 @@ def _type_issue(key: str, spec: KeySpec, value: Any) -> Optional[Issue]:
         else:
             bad = [v for v in value if not _engine_read(_CTYPE[elem], v)[0]]
         if bad:
-            return Issue(key, "error", f"{key} holds items that are not {elem}: {bad[:3]!r}.",
-                         f"Make every item a {elem}.")
+            item = "a map" if elem == "dict" else _CTYPE_TEXT[_CTYPE[elem]]
+            return Issue(key, "error", f"{key} holds items that are not {item}: {bad[:3]!r}.",
+                         f"Make every item {item}.")
         if elem == "str":
             if None in value:
                 return Issue(key, "error", f'{key} holds a null item. The engine reads it as '
@@ -576,7 +652,8 @@ def _value_issues(flat: Mapping[str, Any]) -> List[Issue]:
                          "value wraps to a huge batch.", "Use 0 (the built-in cap) or a "
                          "positive facet count."))
     view_factor_file = flat.get("radiation.view_factor_file", _ABSENT)
-    if view_factor_file is not _ABSENT and _engine_read("str", view_factor_file)[1]:
+    # A null is already a type error ("has no value"), so it gets no second issue
+    if view_factor_file not in (_ABSENT, None) and _engine_read("str", view_factor_file)[1]:
         out.append(Issue("radiation.view_factor_file", "warning",
                          "radiation.view_factor_file loads view factors from a file instead of "
                          "building them. Setup does not yet check that the file was built for "
@@ -616,8 +693,10 @@ def _vf_issue(key: str, spec: KeySpec, value: Any, flat: Mapping[str, Any]) -> O
             return Issue(key, "warning", f"{key} = {shown} has no effect: it is an option of "
                          f"the {name} view-factor builder, which runs only with {condition}.",
                          f"Remove {key}.")
-    return Issue(key, "error", f"{key} = {shown} changes how view factors are built: "
-                 f"{_VF_NOT_OFFERED}.", f"Remove {key} (engine default {spec.default!r}).")
+    what = (_PRUNE_TEXT if key == "radiation.radiance_prune_eps"
+            else "changes how view factors are built")
+    return Issue(key, "error", f"{key} = {shown} {what}: {_VF_NOT_OFFERED}.",
+                 f"Remove {key} (engine default {spec.default!r}).")
 
 
 def _engine_env_issues(value: Any) -> List[Issue]:
@@ -635,10 +714,20 @@ def _engine_env_issues(value: Any) -> List[Issue]:
     for name, setting in value.items():
         key = f"engine_env.{name}"
         name = str(name)
-        if name in ENGINE_ENV_VF_NAMES or name.startswith(ENGINE_ENV_VF_PREFIXES):
+        remove = f"Remove {name} from engine_env."
+        if name == "PTM_RADIANCE_PRUNE_EPS":
+            out.append(Issue(key, "error", f"engine_env.{name} {_PRUNE_TEXT}: "
+                             f"{_VF_NOT_OFFERED}.", remove))
+        elif name in ENGINE_ENV_VF_NAMES or name.startswith(ENGINE_ENV_VF_PREFIXES):
             out.append(Issue(key, "error", f"engine_env.{name} changes how view factors are "
                              f"built or what the radiation exchange uses: {_VF_NOT_OFFERED}.",
-                             f"Remove {name} from engine_env."))
+                             remove))
+        elif name.startswith("PTM_") and not (name in ENGINE_ENV_WARN_NAMES
+                                              or name.startswith(ENGINE_ENV_WARN_PREFIXES)):
+            out.append(Issue(key, "error", f"engine_env.{name} is not offered in setup: of the "
+                             f"PTM_ variables, setup offers only the illumination options "
+                             f"(PTM_ILLUM_*) and the log, dump and performance variables.",
+                             remove))
         elif isinstance(setting, (list, Mapping)):
             out.append(Issue(key, "warning", f"The engine skips engine_env.{name}: its value "
                              f"is not a plain scalar.", "Give a plain value, or remove it."))
@@ -682,9 +771,13 @@ def validate(cfg: Mapping[str, Any]) -> List[Issue]:
       option of the H-matrix or Monte Carlo builder while that builder is
       off is a warning that it has no effect. ``exchange_selection`` other
       than ``all`` is an error, and ``view_factor_file`` a warning;
-    - an ``engine_env`` variable of the view-factor and radiation families
-      (:data:`ENGINE_ENV_VF_PREFIXES`, :data:`ENGINE_ENV_VF_NAMES`) is an
-      error; any other variable is a warning that it is not checked;
+    - ``engine_env`` as an allowlist: a PTM_ variable is a warning that it is
+      not checked when it is an illumination option
+      (:data:`ENGINE_ENV_WARN_PREFIXES`) or a log, dump or performance
+      variable (:data:`ENGINE_ENV_WARN_NAMES`), and an error (not offered
+      in setup) otherwise, with the view-factor and radiation families
+      (:data:`ENGINE_ENV_VF_PREFIXES`, :data:`ENGINE_ENV_VF_NAMES`) named as
+      such. A variable outside PTM_ is a warning;
     - the parser's own checks on ``semi_axes_km``, ``cache_file`` with
       ``cache_files``, and negative GPU batch sizes.
 
@@ -772,6 +865,12 @@ def _unknown_key_issue(key: str, value: Any, specs: Mapping[str, KeySpec],
 def _builtin_action(name: str, value: Any, flat: Mapping[str, Any]) -> str:
     """Action for material property ``name`` = ``value`` meant for a built-in body."""
     entry = _PLAIN_THERMOPHYSICAL[name]
+    if entry is None and name in _SET_BY_CONSTANT_TI:
+        return (f"A built-in body has no key for {name} alone. "
+                f"thermophysical.constant_thermal_inertia (> 0, J m^-2 K^-1 s^-1/2) sets "
+                f"chi = 0, rhod = rhos, kd = ks and a constant cp (cp0 = TI^2 / (ks rhos), "
+                f"no cp(T)) together; use it only if all of these are meant. Otherwise "
+                f"remove {name}.")
     if entry is None:
         return f"A built-in body has no key for {name}. Remove it."
     key, bound = entry
@@ -803,7 +902,8 @@ def _plain_thermophysical_issue(key: str, leaf: str, name: str, value: Any, gene
     message = (f"The engine does not read {key}: material properties are read only under "
                f"generic_body.surface.")
     if leaf != name:
-        return Issue(key, severity, message, "Remove it. Only use_default_albedo is read "
+        # A use_default_<k> key sets no value, so it stays a warning under either policy
+        return Issue(key, "warning", message, "Remove it. Only use_default_albedo is read "
                      "among the use_default_ keys.")
     if generic:
         return Issue(key, severity, message, f"Set generic_body.surface.{name} instead.")
