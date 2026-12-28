@@ -316,6 +316,15 @@ set_target_properties(test_equilibration_dt
 # Scalar surface-Newton convergence gate. Links `thermal` so it
 # measures the SHIPPING surfTemp against a float64 bisection root -- a stale
 # libthermal would be caught by the emulation-fidelity self-check inside.
+# The export check that refuses a missing or invalid surface temperature
+# (main/temperature_window.h). Header only, no engine run.
+add_executable(test_temperature_window test_temperature_window.cpp)
+target_include_directories(test_temperature_window PRIVATE ${CMAKE_SOURCE_DIR}/src/cpp)
+set_target_properties(test_temperature_window
+    PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+
 add_executable(test_surface_newton test_surface_newton.cpp)
 target_link_libraries(test_surface_newton
     PRIVATE
