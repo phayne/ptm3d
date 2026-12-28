@@ -407,7 +407,8 @@ def _ctype(key: str, schema_type: str) -> str:
 def _read(flat: Mapping[str, Any], key: str) -> Tuple[bool, Any]:
     """``(readable, value)`` the engine takes for a scalar key; the engine
     default when the key is absent (None where the schema has none)."""
-    spec = schema()[key]
+    schema()                                   # builds the cache on first use
+    spec = _SCHEMA[key]
     value = flat.get(key, _ABSENT)
     if value is _ABSENT:
         return True, spec.default if spec.has_default else None
@@ -493,13 +494,24 @@ def _type_issue(key: str, spec: KeySpec, value: Any) -> Optional[Issue]:
                          f"Write it as a list, e.g. {key.rsplit('.', 1)[1]}: [...].")
         if elem == "dict":
             bad = [v for v in value if not isinstance(v, Mapping)]
-        elif elem == "str":
-            bad = [v for v in value if not isinstance(v, str)]
         else:
             bad = [v for v in value if not _engine_read(_CTYPE[elem], v)[0]]
         if bad:
             return Issue(key, "error", f"{key} holds items that are not {elem}: {bad[:3]!r}.",
                          f"Make every item a {elem}.")
+        if elem == "str":
+            if None in value:
+                return Issue(key, "error", f'{key} holds a null item. The engine reads it as '
+                             f'the text "null".', "Give a value or remove the item.")
+            if any(not isinstance(v, str) for v in value):
+                return Issue(key, "warning", f"{key} holds items loaded as numbers or "
+                             f"booleans. The engine reads each as the text written in the "
+                             f"file.", "Quote the items to make the text explicit.")
+        if elem == "int":
+            for item in value:
+                issue = _octal_issue(key, item)
+                if issue is not None:
+                    return issue
         return None
     ctype = _ctype(key, want)
     if value is None:
@@ -517,12 +529,20 @@ def _type_issue(key: str, spec: KeySpec, value: Any) -> Optional[Issue]:
     if not ok:
         return Issue(key, "error", f"The engine cannot read {key} = {value!r} as "
                      f"{_CTYPE_TEXT[ctype]}, so it stops.", f"Give {_CTYPE_TEXT[ctype]}.")
-    if ctype in _INT_RANGE and isinstance(value, str):
-        body = value.rstrip(_WS).lstrip("+-")
-        if body[:1] == "0" and body[1:2].isdigit() and number != int(value.rstrip(_WS)):
-            return Issue(key, "warning", f"The engine reads {key} = {value!r} as the octal "
-                         f"number {number}: a leading 0 makes an integer octal.",
-                         f"Write {number} if that is meant, or drop the leading 0.")
+    return _octal_issue(key, value) if ctype in _INT_RANGE else None
+
+
+def _octal_issue(key: str, value: Any) -> Optional[Issue]:
+    """Warning for integer text whose leading 0 makes the engine read another
+    number than the decimal one (010 is 8), or None."""
+    if not isinstance(value, str):
+        return None
+    ok, number = _engine_read("long long", value)
+    body = value.rstrip(_WS).lstrip("+-")
+    if ok and body[:1] == "0" and body[1:2].isdigit() and number != int(value.rstrip(_WS)):
+        return Issue(key, "warning", f"The engine reads {value!r} in {key} as the octal "
+                     f"number {number}: a leading 0 makes an integer octal.",
+                     f"Write {number} if that is meant, or drop the leading 0.")
     return None
 
 
@@ -564,12 +584,17 @@ def _value_issues(flat: Mapping[str, Any]) -> List[Issue]:
                          "Check that the file matches the mesh and the standard sparse view "
                          "factors, or remove the key to build them."))
     ok, selection = _read(flat, "radiation.exchange_selection")
-    if ok and selection != "all":
+    if ok and selection == "shadow":
         out.append(Issue("radiation.exchange_selection", "error",
-                         f"radiation.exchange_selection = {selection!r} keeps the indirect flux "
-                         f"on part of the faces only: not offered in setup, which keeps it on "
-                         f"all faces.", "Remove radiation.exchange_selection (engine default "
+                         "radiation.exchange_selection = 'shadow' keeps the indirect flux on "
+                         "shadowed faces only: not offered in setup, which keeps it on all "
+                         "faces.", "Remove radiation.exchange_selection (engine default "
                          "'all')."))
+    elif ok and selection != "all":
+        out.append(Issue("radiation.exchange_selection", "error",
+                         f"radiation.exchange_selection = {selection!r} is not all or shadow, "
+                         f"so the engine stops.", "Remove radiation.exchange_selection "
+                         "(engine default 'all')."))
     return out
 
 
@@ -597,8 +622,12 @@ def _vf_issue(key: str, spec: KeySpec, value: Any, flat: Mapping[str, Any]) -> O
 
 def _engine_env_issues(value: Any) -> List[Issue]:
     """Issues for the engine_env block (ConfigParser::applyEngineEnv)."""
-    if value is None or value == {}:
+    if value == {}:
         return []
+    if value is None:
+        return [Issue("engine_env", "warning", "engine_env is empty (null), and the engine "
+                      "reports it as not a map.", "Remove engine_env, or list NAME: value "
+                      "lines under it.")]
     if not isinstance(value, Mapping):
         return [Issue("engine_env", "warning", "engine_env is not a map of NAME: value pairs, "
                       "so the engine ignores it.", "Write it as NAME: value lines.")]
@@ -747,6 +776,8 @@ def _builtin_action(name: str, value: Any, flat: Mapping[str, Any]) -> str:
         return f"A built-in body has no key for {name}. Remove it."
     key, bound = entry
     ok, number = _engine_read("double", value)
+    if ok and number != number:
+        return f"A built-in body has no key that sets {name} to NaN; the body's value applies."
     if ok and not (number >= 0 if bound == ">= 0" else number > 0):
         below = "< 0" if bound == ">= 0" else "<= 0"
         return (f"A built-in body has no key that sets {name} {below}; the body's value "
@@ -796,7 +827,8 @@ def _yaml():
     integer is loaded from decimal or 0x text only. An integer written with a
     leading 0 (``010``) or with 0o stays text, since the engine's reading of it
     depends on the key: octal for an integer key, decimal for a number key,
-    and no number at all for 0o (see :func:`validate`). The dumper quotes a
+    and no number at all for 0o (see :func:`validate`). So does text out of
+    the range the engine reads as a double (``1e400``). The dumper quotes a
     string that either YAML 1.1 or 1.2 would read as something else, so the
     text reads back the same in PyYAML and in the engine.
     """
@@ -840,6 +872,14 @@ def _yaml():
         return int(text, 10)
 
     Loader.add_constructor(tags["int"], construct_int)
+
+    def construct_float(loader, node):
+        text = loader.construct_scalar(node)
+        if not _engine_read("double", text)[0]:
+            return text            # 1e400, 1e-400: the engine stops on them, see validate
+        return yaml.SafeLoader.construct_yaml_float(loader, node)
+
+    Loader.add_constructor(tags["float"], construct_float)
 
     class Dumper(yaml.SafeDumper):
         """Quotes a string that YAML 1.1 or 1.2 would resolve to another type."""

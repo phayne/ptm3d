@@ -46,8 +46,8 @@ def _examples():
 MOON = {"simulation": {"body": "Moon", "duration_days": 29.53, "timesteps": 240}}
 
 
-# as<int>, as<long long>, as<double> and as<bool> of each scalar text, measured
-# with yaml-cpp 0.8.0 built against libc++ (macOS, as the engine is built).
+# as<int>, as<long long>, as<double> and as<bool> of each scalar text, as
+# yaml-cpp 0.8.0 built against libc++ gives them (macOS, as the engine is built).
 # None = the conversion throws, so the engine stops on the key.
 INF = float("inf")
 NAN = float("nan")
@@ -515,7 +515,7 @@ def test_engine_env_view_factor_variables():
 
 def test_engine_reads_scalars_as_yaml_cpp():
     """The value validate takes for a scalar is the one yaml-cpp converts, on every
-    text of a measured table: a leading 0 is octal for an int (and decimal for a
+    text of the yaml-cpp table above: a leading 0 is octal for an int (and decimal for a
     double), 0o is no number, an int is 32-bit (64-bit for thermal.gpu_batch_size),
     a double may be hexadecimal but not subnormal or out of range, a bool is one
     of the exact names, and leading blanks fail where trailing ones do not.
@@ -684,6 +684,51 @@ def test_null_values_and_quoted_batch_sizes():
     assert config.validate({"thermal": {"gpu_batch_size": "-0x1"}})[0].severity == "error"
 
 
+def test_review_round_cases():
+    """Text out of a double's range stays text in loads and is a type error; an
+    exchange_selection the engine does not know says the engine stops; number
+    items of a text list are a warning, null items an error; an octal item of an
+    integer list is a warning; a null engine_env is a warning; a NaN material
+    value is named as NaN.
+    """
+    cfg = config.loads("simulation:\n  duration_days: 1e400\noutput:\n  map_depths_m: [1e-400]\n"
+                       "radiation:\n  aca_tolerance: 5e-324\n")
+    assert cfg == {"simulation": {"duration_days": "1e400"},
+                   "output": {"map_depths_m": ["1e-400"]},
+                   "radiation": {"aca_tolerance": "5e-324"}}, cfg
+    issues = _by_key(config.validate(cfg))
+    for key in ("simulation.duration_days", "output.map_depths_m", "radiation.aca_tolerance"):
+        assert [i.severity for i in issues[key]] == ["error"], (key, issues.get(key))
+    assert config.loads(config.dumps(cfg)) == cfg
+    assert config.loads("a: .inf\nb: -.inf\n") == {"a": float("inf"), "b": float("-inf")}
+
+    shadow = config.validate({"radiation": {"exchange_selection": "shadow"}})[0]
+    assert "not offered in setup" in shadow.message and "stops" not in shadow.message, shadow
+    typo = config.validate({"radiation": {"exchange_selection": "All"}})
+    assert [i.severity for i in typo] == ["error"] and "stops" in typo[0].message, typo
+
+    stats = _by_key(config.validate({"output": {"map_depth_stats": ["avg", 1]}}))
+    assert [i.severity for i in stats["output.map_depth_stats"]] == ["warning"], stats
+    stats = _by_key(config.validate({"output": {"map_depth_stats": ["avg", None]}}))
+    assert [i.severity for i in stats["output.map_depth_stats"]] == ["error"], stats
+    assert 'the text "null"' in stats["output.map_depth_stats"][0].message, stats
+    stats = _by_key(config.validate({"output": {"map_depth_stats": ["avg", ["max"]]}}))
+    assert [i.severity for i in stats["output.map_depth_stats"]] == ["error"], stats
+
+    ids = _by_key(config.validate(config.loads("thermal:\n  gpu_device_ids: [0, 010]\n")))
+    assert [i.severity for i in ids["thermal.gpu_device_ids"]] == ["warning"], ids
+    assert "octal" in ids["thermal.gpu_device_ids"][0].message, ids
+    assert config.validate({"thermal": {"gpu_device_ids": ["07", 1]}}) == []
+
+    env = config.validate(config.loads("engine_env:\n"))
+    assert [(i.key, i.severity) for i in env] == [("engine_env", "warning")], env
+    assert config.validate({"engine_env": {}}) == []
+
+    nan = _by_key(config.validate(dict(MOON, thermophysical={"albedo": float("nan")})))
+    action = nan["thermophysical.albedo"][0].action
+    assert "NaN" in action and "< 0" not in action, action
+
+
 def test_policy_constants():
     """The two policy choices are one constant each, and switching either one
     changes the verdict as named: material keys under thermophysical: block, and
@@ -727,6 +772,7 @@ TESTS = [
     test_builder_keys_without_their_builder,
     test_exchange_selection_and_view_factor_file,
     test_null_values_and_quoted_batch_sizes,
+    test_review_round_cases,
     test_policy_constants,
 ]
 
