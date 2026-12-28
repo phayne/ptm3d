@@ -40,7 +40,7 @@ MIXED = "mixed"
 ENGINE_FILES = frozenset({
     "provenance.txt", "metadata.txt", "time_steps.txt", "mesh.ply",
     "config_used.yaml", "heartbeat.txt", "body_positions.csv", "statistics",
-    "logs",
+    "logs", "run_complete.txt",
 })
 
 # provenance.txt keys that identify the engine, with the name used here
@@ -258,6 +258,10 @@ class RunRecord:
         What was compared and found consistent.
     unknown : tuple of str
         What the run does not record, one line each.
+    completion : ptm.completion.Completion or None
+        The engine's completion markers and any ``*.partial`` file, as
+        :attr:`ptm.runs.Run.completion`. Only ``completion.complete`` means
+        the run records that it finished.
     """
 
     path: str
@@ -273,11 +277,14 @@ class RunRecord:
     logs: Tuple[LogFile, ...]
     checked: Tuple[str, ...]
     unknown: Tuple[str, ...]
+    completion: Any = None
 
     def summary(self) -> str:
         """The record as lines of text, unknown entries marked UNKNOWN."""
         vf = self.view_factors
         lines = [f"run {self.path} ({self.layout})"]
+        if self.completion is not None:
+            lines.append(f"  completion: {self.completion.text}")
         lines += [f"  engine {k}: {v}" for k, v in self.engine.items()]
         lines.append(f"  config: {self.config['file']}")
         lines.append(f"  view factors: {vf.source}; file {vf.file}; nnz {vf.nnz}; "
@@ -966,13 +973,18 @@ def build_record(run, logs: Optional[Sequence[Path]] = None) -> RunRecord:
 
     markers, other = _markers(root, folders)
     checked.append("frame files counted per field against the rows of the time axis")
+    done = run.completion
+    if done.complete:
+        checked.append(f"completion: {done.text}")
+    else:
+        unknown.append(f"completion: {done.text}. The run is not recorded as complete")
 
     return RunRecord(
         path=str(root), layout=run.layout, engine=engine, config=config,
         view_factors=vf, thermal=thermal, engine_env=env,
         completeness=completeness, markers=markers, other_files=other,
         logs=tuple(log_files), checked=tuple(dict.fromkeys(checked)),
-        unknown=tuple(dict.fromkeys(unknown)))
+        unknown=tuple(dict.fromkeys(unknown)), completion=done)
 
 
 def _combine_routes(routes: Dict[int, ViewFactorRoute], names: Sequence[str]
