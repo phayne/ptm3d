@@ -75,6 +75,9 @@ details summary { cursor: pointer; margin: 22px 0 6px; font-family: var(--serif)
 .limits input { width: 86px; }
 .note { font-size: 12.5px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 8px; margin: 4px 0 8px; }
 .warn { color: var(--warn); }
+.record-frames { margin: 2px 0 4px; padding-left: 16px; }
+.record-missing summary { margin: 2px 0; font-family: inherit; font-size: 12px; text-decoration: underline; }
+.record-missing pre { max-height: 140px; margin: 2px 0 4px; }
 .colorbar { width: 100%; height: 64px; display: block; margin-top: 8px; }
 
 .stepbar { display: flex; align-items: center; gap: 6px; padding: 8px 18px; border-top: 1px solid var(--line); white-space: nowrap; }
@@ -117,3 +120,13 @@ details summary { cursor: pointer; margin: 22px 0 6px; font-family: var(--serif)
 .refusal { border-left: 3px solid var(--warn); padding: 4px 8px; }
 .jobs li { margin: 2px 0; }
 .page-run.compare-mode .run-only { display: none; }
+
+/* The Ice stability page */
+.page-run.ice-mode .run-only, .page-run.ice-mode .no-ice, .page-run.ice-refused .ice-needs-map { display: none; }
+.ice-legend { list-style: none; padding: 0; margin: 4px 0; }
+.ice-legend li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; margin: 3px 0; }
+.ice-legend li > span:nth-child(2) { flex: 1; }
+.ice-legend .swatch { flex: none; width: 14px; height: 10px; border: 1px solid var(--line); display: inline-block; }
+.ice-legend .count { flex-basis: 100%; padding-left: 22px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ice-products { padding-left: 16px; margin: 4px 0; }
+.ice-products .refused { border-left: 3px solid var(--warn); padding-left: 6px; }

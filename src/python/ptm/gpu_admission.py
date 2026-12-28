@@ -24,6 +24,7 @@ The user settings file (``~/.ptm3d/settings.yaml``, optional) holds::
     require_machine_policy: false   # true: no GPU job without a machine policy
     gpu:
       max_concurrent: 1
+    remote_hosts: [...]             # hosts to watch: see ptm.remote.load_hosts
 
 A machine policy (``~/.ptm3d/machine_policy.yaml``, optional, local to the
 machine and never part of a repository) adds rules for that machine, each
@@ -109,7 +110,8 @@ _MONITOR_TIMEOUT_S = 30.0
 # Characters of a command's output kept in the record
 _OUTPUT_CHARS = 4000
 
-_SETTINGS_KEYS = {"require_machine_policy", "gpu", "state_dir"}
+# remote_hosts is read by ptm.remote.load_hosts
+_SETTINGS_KEYS = {"require_machine_policy", "gpu", "state_dir", "remote_hosts"}
 _SETTINGS_GPU_KEYS = {"max_concurrent"}
 _POLICY_KEYS = {"preflight", "monitor", "monitor_every_s", "stop_c", "soft_stop",
                 "min_idle_s", "external_lock", "require_approval_over_h",
@@ -326,8 +328,11 @@ def load_policy(path: Optional[Union[str, Path]] = None) -> Optional[Policy]:
         return None
     raw = _load_yaml(path, "machine policy")
     where = str(path)
-    if not isinstance(raw, dict) or set(raw) != {"gpu"} or not isinstance(raw["gpu"], dict):
-        raise JobRefused(f"{where} must hold one mapping, gpu:, and nothing else. See "
+    # monitor: holds the workbench monitor's settings (e.g. disk_floor_gib), read by it alone
+    if not isinstance(raw, dict) or not isinstance(raw.get("gpu"), dict) \
+            or set(raw) - {"gpu", "monitor"} or not isinstance(raw.get("monitor", {}), dict):
+        raise JobRefused(f"{where} must hold one mapping, gpu:, and at most a monitor: "
+                         f"mapping beside it (the workbench monitor's settings). See "
                          f"{_EXAMPLE}.")
     gpu = raw["gpu"]
     where_gpu = where + " gpu"

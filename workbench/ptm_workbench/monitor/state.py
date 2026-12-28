@@ -9,6 +9,11 @@ and ETA code and never writes: opening a campaign with
 :func:`ptm.campaign.load` would rewrite its record and compute the engine's
 identity.
 
+The page also shows what applies to GPU jobs on this machine
+(:func:`ptm.gpu_admission.machine_policy_status`, read at each snapshot) and
+the jobs on the hosts of the user settings, read in the background by
+:class:`ptm_workbench.monitor.remote_view.RemoteWatch` and never waited on.
+
 Text sent to the browser carries no absolute path, as in the run library:
 names are paths relative to the root, and messages pass through
 :func:`ptm_workbench.library.scrub_paths`. The one exception is the command
@@ -27,9 +32,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ptm import campaign, jobs
+from ptm import campaign, gpu_admission, jobs
 
 from ..library import _UNITS_DISPLAY, Library, _run_id, scrub_paths
+from .remote_view import RemoteWatch
 
 __all__ = ["CampaignView", "DiskFloor", "Monitor", "MonitorError", "STOPPABLE",
            "disk_floor", "gate_numbers", "scan"]
@@ -347,11 +353,17 @@ class Monitor:
         Offer the stop at a boundary. Default False: the page reads only.
     notes : list of str, optional
         Problems found at launch (e.g. reading the policy file), shown as alerts.
+    policy, settings : pathlib.Path, optional
+        Machine policy and user settings files whose GPU status is shown.
+        Default those of :mod:`ptm.gpu_admission`.
+    remote : RemoteWatch, optional
+        Readers of the jobs on other hosts. Default none.
     """
 
     def __init__(self, root, depth: int = DEFAULT_DEPTH, floor: Optional[DiskFloor] = None,
                  library: Optional[Library] = None, allow_stop: bool = False,
-                 notes: Optional[List[str]] = None):
+                 notes: Optional[List[str]] = None, policy: Optional[Path] = None,
+                 settings: Optional[Path] = None, remote: Optional[RemoteWatch] = None):
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
             raise FileNotFoundError(f"{self.root} is not a folder")
@@ -360,6 +372,9 @@ class Monitor:
         self.library = library
         self.allow_stop = bool(allow_stop)
         self.notes = list(notes or [])
+        self.policy = policy
+        self.settings = settings
+        self.remote = remote
         self._lock = threading.Lock()
         self._missing_rescanned: set = set()
 
@@ -542,8 +557,32 @@ class Monitor:
         for name, error in snap["unlisted"]:
             alerts.append({"kind": "monitor", "severity": "warning", "where": name,
                            "text": f"folder not listed: {error}"})
+        policy = snap["machine_policy"]
+        if policy["state"] == "invalid" or policy["gpu_jobs"] == "refused":
+            alerts.append({"kind": "GPU jobs refused", "severity": "serious",
+                           "where": "this machine", "text": policy["text"]})
+        for host in snap["remote"]:
+            where = f"host {host['name']}"
+            if host["error"]:
+                alerts.append({"kind": "host not read", "severity": "serious", "where": where,
+                               "text": host["error"]})
+            for job in host["jobs"]:
+                alerts += self._job_alerts(job, f"{where} / {job['name']}")
         alerts.sort(key=lambda a: _SEVERITY_ORDER.get(a["severity"], 9))
         return alerts
+
+    def _machine_policy(self) -> Dict[str, Any]:
+        """:func:`ptm.gpu_admission.machine_policy_status` for the page: state, text, settings."""
+        try:
+            status = gpu_admission.machine_policy_status(self.policy, self.settings)
+        except Exception as exc:                                       # noqa: BLE001
+            return {"state": "invalid", "gpu_jobs": "refused", "require_machine_policy": None,
+                    "text": f"the machine policy status was not read: "
+                            f"{type(exc).__name__}: {exc}"}
+        settings = status.get("settings") or {}
+        return {"state": status["state"], "gpu_jobs": status["gpu_jobs"],
+                "text": status["text"],
+                "require_machine_policy": settings.get("require_machine_policy")}
 
     # --- run links ------------------------------------------------------------------
 
@@ -592,6 +631,8 @@ class Monitor:
                 "unlisted": [(self.name_of(p), e) for p, e in found.unlisted],
                 "jobs": [self._job_item(p, now) for p in found.jobs],
                 "campaigns": [self._campaign_item(p, now) for p in found.campaigns],
+                "machine_policy": self._machine_policy(),
+                "remote": [] if self.remote is None else self.remote.view(),
             }
             try:
                 usage = shutil.disk_usage(str(self.root))

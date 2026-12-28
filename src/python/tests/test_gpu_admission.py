@@ -383,6 +383,14 @@ def test_invalid_policy_or_settings_refuse_gpu_jobs(tmp):
     expect_refused("need gpu.monitor", lambda: admission(tmp, exe, config, policy))
     policy.write_text("gpu: [1, 2]\n")
     expect_refused("must hold one mapping", lambda: admission(tmp, exe, config, policy))
+    policy.write_text("gpu: {}\nother: {}\n")
+    expect_refused("must hold one mapping", lambda: admission(tmp, exe, config, policy))
+    policy.write_text("gpu: {}\nmonitor: 5\n")
+    expect_refused("must hold one mapping", lambda: admission(tmp, exe, config, policy))
+    # The workbench monitor's block beside gpu: does not refuse GPU jobs
+    policy.write_text("gpu: {max_concurrent: 1}\nmonitor: {disk_floor_gib: 5}\n")
+    status = gpu_admission.machine_policy_status(policy, tmp / "settings.yaml")
+    assert status["state"] == "active" and status["gpu_jobs"] == "allowed", status
     policy.write_text("gpu: {stop_c: [\n")
     exc = expect_refused("is not valid YAML", lambda: admission(tmp, exe, config, policy))
     status = gpu_admission.machine_policy_status(policy, tmp / "settings.yaml")
