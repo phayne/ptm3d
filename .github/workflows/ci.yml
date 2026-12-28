@@ -217,6 +217,9 @@ jobs:
       - name: Config checks and YAML writer (ptm.config)
         run: python3 src/python/tests/test_config.py
 
+      - name: Standard model setups (ptm.presets)
+        run: python3 src/python/tests/test_presets.py
+
       # Figures and movies of synthetic runs on an Agg canvas: the files, the
       # provenance records, map coverage, and the refusals. The movie checks
       # need the export extra (imageio-ffmpeg).
