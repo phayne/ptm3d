@@ -5729,6 +5729,16 @@ bool runThermalModelsForAllFaces(
     
     size_t n_faces = mesh->faces.size();
 
+    // An empty or short array means the flux could not be computed (the error is
+    // printed above). Integrating without it would give every facet zero flux.
+    if (absorbed_flux.size() != n_faces * static_cast<size_t>(total_time_steps)) {
+        std::cerr << "[Thermal] ERROR: the absorbed flux holds " << absorbed_flux.size()
+                  << " values, but " << n_faces << " faces x " << total_time_steps
+                  << " steps are needed. No temperatures can be computed, so the run stops."
+                  << std::endl;
+        return false;
+    }
+
     // Per-facet time-mean indirect flux, added to the equilibration steps
     // [0, equilibration_steps) only. An empty vector adds nothing.
     if (!eq_indirect_flux.empty() && equilibration_steps > 0) {
@@ -5857,17 +5867,10 @@ bool runThermalModelsForAllFaces(
             size_t f = start_face + local_idx;
             
             try {
-                // Steps beyond the flux array get zero flux. This includes every
-                // step if calculateAbsorbedFlux() returned an empty vector.
+                // The array size was checked above
                 std::vector<double> face_flux(total_time_steps);
-                for (int t = 0; t < total_time_steps; t++) {
-                    size_t idx = f * total_time_steps + t;
-                    if (idx < absorbed_flux.size()) {
-                        face_flux[t] = absorbed_flux[idx];
-                    } else {
-                        face_flux[t] = 0.0;
-                    }
-                }
+                for (int t = 0; t < total_time_steps; t++)
+                    face_flux[t] = absorbed_flux[f * total_time_steps + t];
 
                 // Per-facet Qb and H, -1 for the planet's value
                 double face_qb = (face_Qb && f < face_Qb->size()) ? (*face_Qb)[f] : -1.0;
