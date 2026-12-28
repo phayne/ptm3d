@@ -490,10 +490,15 @@ def engine_identity(exe: Union[str, Path], env: Optional[Mapping[str, str]] = No
     dict
         ``path``, ``md5``, ``size_bytes``, ``mtime_utc``, the git fields of
         :class:`ptm.run.BinaryProvenance`, ``libraries`` (a list of
-        ``{name, path, md5}``) and ``library_notes``.
+        ``{name, path, md5}``) and ``library_notes``. The git fields are
+        those of the checkout that holds the binary, or of the folder it is
+        in when no checkout does. The caller's folder and ``PTM_ROOT`` are
+        not consulted, since they need not be the engine's.
     """
     exe = Path(exe).expanduser().resolve()
-    prov = engine_run.binary_provenance(exe, check_help=False).as_dict()
+    from . import paths
+    checkout = next((d for d in exe.parents if paths._looks_like_repo(d)), exe.parent)
+    prov = engine_run.binary_provenance(exe, repo_root=checkout, check_help=False).as_dict()
     out = {k: (str(v) if isinstance(v, Path) else v) for k, v in prov.items()}
     out["unavailable"] = list(out.get("unavailable") or ())
     env = dict(env or {})

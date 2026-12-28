@@ -15,7 +15,9 @@ What is checked:
    The submit runs them, and its GPU record differs from the plan's only in
    their results.
 5. The commit an engine was built from is recorded for a CPU job too, so a
-   binary not built from its checkout's HEAD is reported as such.
+   binary not built from its checkout's HEAD is reported as such; and the
+   git fields of the engine identity come from the binary's own checkout,
+   never from the caller's folder or PTM_ROOT.
 6. The plan carries the warnings submit gives.
 7. The estimate: facets from the icosphere level or the mesh file's PLY
    header, vertices and mesh.ply bytes as the engine writes them (checked
@@ -260,6 +262,29 @@ def test_engine_not_built_from_head_is_reported_for_a_cpu_job(tmp):
         planned.warnings[0], planned.warnings
 
 
+def test_engine_commit_is_not_taken_from_the_callers_checkout(tmp):
+    # A binary outside any checkout, identified from inside this repository
+    # with PTM_ROOT naming it: the repository's commit is not the engine's
+    tmp = Path(tmp)
+    exe, config, _ = setup(tmp)
+    here, saved = os.getcwd(), os.environ.get("PTM_ROOT")
+    os.chdir(REPO_ROOT)
+    os.environ["PTM_ROOT"] = str(REPO_ROOT)
+    try:
+        ident = jobs.engine_identity(exe)
+        record = jobs.plan(config, tmp / "o", exe=exe, cwd=tmp).record["engine"]
+    finally:
+        os.chdir(here)
+        if saved is None:
+            del os.environ["PTM_ROOT"]
+        else:
+            os.environ["PTM_ROOT"] = saved
+    for found in (ident, record):
+        assert found["repo_root"] == str(exe.resolve().parent), found["repo_root"]
+        assert found["git_sha"] is None and found["git_dirty"] is None, found
+        assert found["unavailable"] and "not a git checkout" in found["unavailable"][0]
+
+
 def test_plan_carries_the_warnings_submit_gives(tmp):
     tmp = Path(tmp)
     exe, config, env = setup(tmp, config_extra="output:\n  locations_file: no_such.csv\n")
@@ -425,6 +450,7 @@ TESTS = [
     test_plan_lists_every_refusal_and_submit_raises_the_first,
     test_plan_of_a_gpu_job_runs_no_policy_command,
     test_engine_not_built_from_head_is_reported_for_a_cpu_job,
+    test_engine_commit_is_not_taken_from_the_callers_checkout,
     test_plan_carries_the_warnings_submit_gives,
     test_estimate_of_an_icosphere_run,
     test_estimate_mesh_bytes_match_the_engine_layout,
