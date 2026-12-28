@@ -46,6 +46,130 @@ def _examples():
 MOON = {"simulation": {"body": "Moon", "duration_days": 29.53, "timesteps": 240}}
 
 
+# as<int>, as<long long>, as<double> and as<bool> of each scalar text, measured
+# with yaml-cpp 0.8.0 built against libc++ (macOS, as the engine is built).
+# None = the conversion throws, so the engine stops on the key.
+INF = float("inf")
+NAN = float("nan")
+YAML_CPP_READS = (
+    ('010', 8, 8, 10.0, None),
+    ('-010', -8, -8, -10.0, None),
+    ('+010', 8, 8, 10.0, None),
+    ('0010', 8, 8, 10.0, None),
+    ('00', 0, 0, 0.0, None),
+    ('0', 0, 0, 0.0, None),
+    ('-0', 0, 0, -0.0, None),
+    ('+0', 0, 0, 0.0, None),
+    ('0500', 320, 320, 500.0, None),
+    ('0764', 500, 500, 764.0, None),
+    ('09', None, None, 9.0, None),
+    ('08', None, None, 8.0, None),
+    ('0o17', None, None, None, None),
+    ('0x1F', 31, 31, 31.0, None),
+    ('0X1F', 31, 31, 31.0, None),
+    ('-0x10', -16, -16, -16.0, None),
+    ('+0x10', 16, 16, 16.0, None),
+    ('0x', None, None, None, None),
+    ('0xG', None, None, None, None),
+    ('2147483647', 2147483647, 2147483647, 2147483647.0, None),
+    ('2147483648', None, 2147483648, 2147483648.0, None),
+    ('-2147483648', -2147483648, -2147483648, -2147483648.0, None),
+    ('-2147483649', None, -2147483649, -2147483649.0, None),
+    ('017777777777', 2147483647, 2147483647, 17777777777.0, None),
+    ('020000000000', None, 2147483648, 20000000000.0, None),
+    ('0x7fffffff', 2147483647, 2147483647, 2147483647.0, None),
+    ('0x80000000', None, 2147483648, 2147483648.0, None),
+    ('-0x80000000', -2147483648, -2147483648, -2147483648.0, None),
+    ('3000000000', None, 3000000000, 3000000000.0, None),
+    ('9223372036854775807', None, 9223372036854775807, 9.223372036854776e+18, None),
+    ('9223372036854775808', None, None, 9.223372036854776e+18, None),
+    ('-9223372036854775808', None, -9223372036854775808, -9.223372036854776e+18, None),
+    ('5 ', 5, 5, 5.0, None),
+    ('5\t', 5, 5, 5.0, None),
+    (' 5', None, None, None, None),
+    ('1_000', None, None, None, None),
+    ('+-1', None, None, None, None),
+    ('1e3', None, None, 1000.0, None),
+    ('1E3', None, None, 1000.0, None),
+    ('1.0', None, None, 1.0, None),
+    ('1.', None, None, 1.0, None),
+    ('5.', None, None, 5.0, None),
+    ('.5', None, None, 0.5, None),
+    ('+.5', None, None, 0.5, None),
+    ('-.5', None, None, -0.5, None),
+    ('.', None, None, None, None),
+    ('1e', None, None, None, None),
+    ('1e+', None, None, None, None),
+    ('0.1', None, None, 0.1, None),
+    ('1e-3', None, None, 0.001, None),
+    ('1.0e-07', None, None, 1e-07, None),
+    ('010.5', None, None, 10.5, None),
+    ('1e400', None, None, None, None),
+    ('-1e400', None, None, None, None),
+    ('1e-400', None, None, None, None),
+    ('1e-310', None, None, None, None),
+    ('4.9e-324', None, None, None, None),
+    ('2.2250738585072014e-308', None, None, 2.2250738585072014e-308, None),
+    ('2.2250738585072011e-308', None, None, None, None),
+    ('1.7976931348623157e308', None, None, 1.7976931348623157e+308, None),
+    ('1.7976931348623159e308', None, None, None, None),
+    ('0x10', 16, 16, 16.0, None),
+    ('0x1p3', None, None, 8.0, None),
+    ('0x1.8', None, None, 1.5, None),
+    ('0x.8', None, None, 0.5, None),
+    ('0x1p', None, None, None, None),
+    ('0x1p-1074', None, None, 5e-324, None),
+    ('0x1p1024', None, None, None, None),
+    ('inf', None, None, None, None),
+    ('nan', None, None, None, None),
+    ('Inf', None, None, None, None),
+    ('.inf', None, None, INF, None),
+    ('+.inf', None, None, INF, None),
+    ('-.inf', None, None, -INF, None),
+    ('.Inf', None, None, INF, None),
+    ('.INF', None, None, INF, None),
+    ('-.INF', None, None, -INF, None),
+    ('.nan', None, None, NAN, None),
+    ('.NaN', None, None, NAN, None),
+    ('-.nan', None, None, None, None),
+    ('.inf ', None, None, None, None),
+    ('1.5 ', None, None, 1.5, None),
+    (' 1.5', None, None, None, None),
+    ('1,5', None, None, None, None),
+    ('y', None, None, None, True),
+    ('Y', None, None, None, True),
+    ('yes', None, None, None, True),
+    ('Yes', None, None, None, True),
+    ('YES', None, None, None, True),
+    ('yEs', None, None, None, None),
+    ('n', None, None, None, False),
+    ('N', None, None, None, False),
+    ('no', None, None, None, False),
+    ('No', None, None, None, False),
+    ('NO', None, None, None, False),
+    ('true', None, None, None, True),
+    ('True', None, None, None, True),
+    ('TRUE', None, None, None, True),
+    ('tRue', None, None, None, None),
+    ('false', None, None, None, False),
+    ('False', None, None, None, False),
+    ('FALSE', None, None, None, False),
+    ('on', None, None, None, True),
+    ('On', None, None, None, True),
+    ('ON', None, None, None, True),
+    ('off', None, None, None, False),
+    ('Off', None, None, None, False),
+    ('OFF', None, None, None, False),
+    (' yes', None, None, None, None),
+    ('yes ', None, None, None, None),
+    ('1', 1, 1, 1.0, None),
+    ('t', None, None, None, None),
+    ('null', None, None, None, None),
+    ('~', None, None, None, None),
+    ('', None, None, None, None),
+)
+
+
 # --------------------------------------------------------------------------
 
 def test_a_clean_config_has_no_issue():
@@ -63,16 +187,19 @@ def test_a_clean_config_has_no_issue():
 
 
 def test_unknown_keys():
-    """An unknown key is an error with the closest sibling key as the action; an
-    unknown section is named; ``engine_env`` is not checked; the recorded
-    generic-body keys are a warning.
+    """An unknown key is a warning with the closest sibling key as the action; an
+    unknown section is named; an ``engine_env`` variable outside the view-factor
+    families is a warning that it is not checked; the recorded generic-body keys
+    are a warning.
     """
     cfg = {"simulation": {"body": "Moon", "timestep": 10},
            "visualization": {"fps": 30},
            "engine_env": {"ANYTHING": "1"},
            "generic_body": {"name": "probe", "spk_file": "x.bsp"}}
     issues = _by_key(config.validate(cfg))
-    assert set(issues) == {"simulation.timestep", "visualization.fps", "generic_body.spk_file"}
+    assert set(issues) == {"simulation.timestep", "visualization.fps", "generic_body.spk_file",
+                           "engine_env.ANYTHING"}, sorted(issues)
+    assert issues["engine_env.ANYTHING"][0].severity == "warning"
     typo = issues["simulation.timestep"][0]
     assert typo.severity == "warning" and "simulation.timesteps" in typo.action, typo
     assert issues["visualization.fps"][0].severity == "warning"
@@ -127,9 +254,10 @@ def test_wrong_types():
 
 
 def test_material_keys_under_thermophysical():
-    """A material key under ``thermophysical:`` is an error whose action is the
-    override key on a built-in body, "no key" for rhos/rhod/cp0/chi, and
-    ``generic_body.surface.<key>`` when a generic body is in use.
+    """A material key under ``thermophysical:`` is a warning (the policy constant)
+    whose action is the override key on a built-in body, "no key" for
+    rhos/rhod/cp0/chi, and ``generic_body.surface.<key>`` when a generic body is
+    in use.
     """
     cfg = dict(MOON, thermophysical={"albedo": 0.12, "Qb": 0.018, "rhos": 1100,
                                      "use_default_ks": False, "albedo_override": 0.12,
@@ -149,8 +277,8 @@ def test_material_keys_under_thermophysical():
 
 
 def test_generic_body_keys_need_a_generic_body():
-    """A ``generic_body`` key with no generic body in use is an error. Any one key of
-    the in-use test removes it. A surface key's action is the built-in override.
+    """A ``generic_body`` key with no generic body in use is a warning. Any one key
+    of the in-use test removes it. A surface key's action is the built-in override.
     """
     cfg = dict(MOON, generic_body={"surface": {"albedo": 0.05, "rhos": 1100},
                                    "shape": {"radius_km": 1.0}})
@@ -314,12 +442,268 @@ def test_loads_reads_scalars_as_the_engine_does():
     string that YAML 1.1 or 1.2 would read as another type.
     """
     cfg = config.loads("a: 1e-3\nb: yes\nc: 010\nd: 0x1F\ne: 2025-01-01T00:00:00\n"
-                       "f: .inf\ng: True\nh: 1:30\ni: ~\n")
-    assert cfg == {"a": 0.001, "b": "yes", "c": 10, "d": 31, "e": "2025-01-01T00:00:00",
-                   "f": float("inf"), "g": True, "h": "1:30", "i": None}, cfg
+                       "f: .inf\ng: True\nh: 1:30\ni: ~\nj: 0o17\nk: 0\nl: -0\nm: +5\n"
+                       "n: 010.5\no: 00\n")
+    # A leading-0 or 0o integer stays text: yaml-cpp reads 010 as 8 for an int key
+    # and 10 for a double key, and 0o17 as neither, so the key decides (validate)
+    assert cfg == {"a": 0.001, "b": "yes", "c": "010", "d": 31, "e": "2025-01-01T00:00:00",
+                   "f": float("inf"), "g": True, "h": "1:30", "i": None, "j": "0o17",
+                   "k": 0, "l": 0, "m": 5, "n": 10.5, "o": "00"}, cfg
     for text in ("1e3", "yes", "on", "010", "0o17", "0x1F", "2025-01-01T00:00:00", "1:30",
                  "~", "TRUE", ".5", "1_000", "null", ""):
         assert config.loads(config.dumps({"x": text}, header="")) == {"x": text}, text
+
+
+def _engine_env_names():
+    """Names of the environment variables the engine's C++ sources read or set.
+
+    Every ``getenv("NAME")`` call and every ``"PTM_..."`` literal (names read
+    through a helper such as ``envTristateFlag``) under ``src/cpp``.
+    """
+    import re
+    names = set()
+    for path in (REPO_ROOT / "src" / "cpp").rglob("*"):
+        if path.suffix not in (".cpp", ".h", ".hpp", ".cl"):
+            continue
+        text = path.read_text(errors="replace")
+        names.update(re.findall(r'getenv\("([A-Za-z0-9_]+)"\)', text))
+        names.update(re.findall(r'"(PTM_[A-Z0-9_]+)"', text))
+    return names
+
+
+def test_engine_env_view_factor_variables():
+    """An ``engine_env`` variable of the view-factor and radiation families is an
+    error with the same "not offered in setup" message as the config keys; any
+    other variable is a warning that it is not checked. The families are taken
+    from the engine's own environment reads: every exact name is read by the
+    engine, every prefix matches a name it reads, and every name it reads that
+    falls in a family is refused.
+    """
+    engine_names = _engine_env_names()
+    for name in config.ENGINE_ENV_VF_NAMES:
+        assert name in engine_names, name
+    for prefix in config.ENGINE_ENV_VF_PREFIXES:
+        assert any(n.startswith(prefix) for n in engine_names), prefix
+    family = sorted(n for n in engine_names if n in config.ENGINE_ENV_VF_NAMES
+                    or n.startswith(config.ENGINE_ENV_VF_PREFIXES))
+    for name in ("PTM_HMATRIX_VF_REPLACE", "PTM_VF_IGNORE_NEAR", "PTM_MC_LEGACY",
+                 "PTM_RADIANCE_PRUNE_EPS", "PTM_EXCHANGE_SELECTION", "PTM_RAD_EMISSIVITY",
+                 "PTM_VFGATE_INJECT_SCALE", "PTM_HMATRIX_ROWFIX"):
+        assert name in family, name
+    issues = _by_key(config.validate({"engine_env": {n: "1" for n in family}}))
+    assert sorted(issues) == [f"engine_env.{n}" for n in family], sorted(issues)
+    for name in family:
+        issue = issues[f"engine_env.{name}"][0]
+        assert issue.severity == "error", issue
+        assert "not offered in setup" in issue.message and "Remove" in issue.action, issue
+    # The value does not matter: many of these are read as set / not set
+    for value in ("0", "", None, 0):
+        assert [i.severity for i in config.validate(
+            {"engine_env": {"PTM_HMATRIX_VF_REPLACE": value}})] == ["error"], value
+    # Any other variable is a warning: free-form, not checked
+    other = config.validate({"engine_env": {"PTM_ILLUM_HORIZON_CULL": "0"}})
+    assert [(i.key, i.severity) for i in other] == [
+        ("engine_env.PTM_ILLUM_HORIZON_CULL", "warning")], other
+    assert "not checked" in other[0].message, other
+    # What the engine skips with a warning is reported too
+    skipped = _by_key(config.validate({"engine_env": {"PTM_A": {"x": 1}}}))
+    assert skipped["engine_env.PTM_A"][0].severity == "warning"
+    assert "skips" in skipped["engine_env.PTM_A"][0].message, skipped
+    not_map = config.validate({"engine_env": ["PTM_A=1"]})
+    assert [(i.key, i.severity) for i in not_map] == [("engine_env", "warning")], not_map
+
+
+def test_engine_reads_scalars_as_yaml_cpp():
+    """The value validate takes for a scalar is the one yaml-cpp converts, on every
+    text of a measured table: a leading 0 is octal for an int (and decimal for a
+    double), 0o is no number, an int is 32-bit (64-bit for thermal.gpu_batch_size),
+    a double may be hexadecimal but not subnormal or out of range, a bool is one
+    of the exact names, and leading blanks fail where trailing ones do not.
+    """
+    def same(a, b):
+        if isinstance(a, float) and isinstance(b, float) and a != a:
+            return b != b
+        return a == b and type(a) is type(b)
+
+    bad = []
+    for text, as_int, as_long, as_double, as_bool in YAML_CPP_READS:
+        for ctype, want in (("int", as_int), ("long long", as_long), ("double", as_double),
+                            ("bool", as_bool)):
+            ok, got = config._engine_read(ctype, text)
+            if (want is None and ok) or (want is not None and not (ok and same(got, want))):
+                bad.append((text, ctype, want, ok, got))
+    assert not bad, bad[:10]
+    # Loaded values: an int outside the C++ type's range is not read
+    assert config._engine_read("int", 3000000000) == (False, None)
+    assert config._engine_read("long long", 3000000000) == (True, 3000000000)
+    assert config._engine_read("double", 5e-324)[0] is False      # written as 5.0e-324
+    assert config._engine_read("str", None) == (True, "null")
+    # loads keeps a leading-0 or 0o integer as text; validate converts it as the engine
+    cfg = config.loads("radiation:\n  max_neighbors: 0500\n  min_neighbors: 0o24\n"
+                       "simulation:\n  timesteps: 010\n  duration_days: 010\n")
+    assert cfg == {"radiation": {"max_neighbors": "0500", "min_neighbors": "0o24"},
+                   "simulation": {"timesteps": "010", "duration_days": "010"}}, cfg
+    issues = _by_key(config.validate(cfg))
+    vf = issues["radiation.max_neighbors"][0]
+    assert vf.severity == "error" and "320" in vf.message, vf         # 0500 octal = 320
+    assert issues["radiation.min_neighbors"][0].severity == "error"   # 0o24 is not an int
+    # 010 is 8 timesteps to the engine: a warning; 10 days for a number key: nothing
+    octal = issues["simulation.timesteps"]
+    assert [i.severity for i in octal] == ["warning"] and "octal" in octal[0].message, octal
+    assert " 8" in octal[0].message, octal
+    assert "simulation.duration_days" not in issues
+    assert config.validate({"simulation": {"timesteps": "07"}}) == []    # same in both bases
+    # 0764 octal is 500, the default: no view-factor error, only the octal warning
+    issue = config.validate(config.loads("radiation:\n  max_neighbors: 0764\n"))
+    assert [(i.severity, "octal" in i.message) for i in issue] == [("warning", True)], issue
+    # Range and blanks
+    assert _by_key(config.validate({"simulation": {"timesteps": 3000000000}}))[
+        "simulation.timesteps"][0].severity == "error"
+    assert config.validate({"thermal": {"gpu_batch_size": 3000000000}}) == []
+    assert "simulation.timesteps" in _by_key(config.validate({"simulation": {"timesteps": " 5"}}))
+    assert config.validate({"simulation": {"timesteps": "5 "}}) == []
+    assert "thermal.use_gpu" in _by_key(config.validate({"thermal": {"use_gpu": " yes"}}))
+    assert config.validate({"simulation": {"duration_days": "0x10"}}) == []
+
+
+def test_albedo_pointer_names_the_albedo_map():
+    """On a built-in body, the albedo action says to set use_albedo_map: false when
+    the per-face albedo map is on (the default), and to remove albedo_map when one
+    is named, since the map otherwise sets the absorbed solar flux.
+    """
+    def action(extra, key="thermophysical.albedo", section=None):
+        cfg = dict(MOON, **extra)
+        cfg.setdefault("thermophysical", {"albedo": 0.12})
+        return _by_key(config.validate(cfg))[key][0].action
+
+    assert "illumination.use_albedo_map: false" in action({})
+    assert "illumination.use_albedo_map: false" in action(
+        {"illumination": {"use_albedo_map": True}})
+    off = action({"illumination": {"use_albedo_map": False}})
+    assert "thermophysical.albedo_override" in off and "use_albedo_map" not in off, off
+    # Text the engine reads as false
+    assert "use_albedo_map" not in action({"illumination": {"use_albedo_map": "no"}})
+    named = action({"illumination": {"use_albedo_map": False, "albedo_map": "a.fits"}})
+    assert "illumination.albedo_map" in named, named
+    # The same pointer for generic_body.surface.albedo with no generic body in use
+    surface = action({"generic_body": {"surface": {"albedo": 0.1}}, "thermophysical": {}},
+                     key="generic_body.surface.albedo")
+    assert "illumination.use_albedo_map: false" in surface, surface
+
+
+def test_qb_pointer_depends_on_the_value():
+    """Qb > 0 points to thermal.geothermal_heat_flow; Qb <= 0 says no key of a
+    built-in body sets it and the body's value applies. Other overrides with a
+    value outside the range they apply in say the same.
+    """
+    def action(value, key="thermophysical", name="Qb"):
+        cfg = dict(MOON, **{key: {name: value}}) if key == "thermophysical" else dict(
+            MOON, generic_body={"surface": {name: value}})
+        return _by_key(config.validate(cfg))[f"{key}.{name}" if key == "thermophysical"
+                                             else f"generic_body.surface.{name}"][0].action
+
+    assert "thermal.geothermal_heat_flow" in action(0.018)
+    assert "thermal.geothermal_heat_flow" in action("0.018")
+    for value in (0, 0.0, -1.0, "0"):
+        text = action(value)
+        assert "geothermal_heat_flow" not in text.replace("> 0", ""), (value, text)
+        assert "body's value applies" in text, (value, text)
+    assert "body's value applies" in action(0.0, key="generic_body")
+    # emissivity_override applies only above 0, albedo_override from 0
+    assert "body's value applies" in action(0.0, name="emissivity")
+    assert "thermophysical.albedo_override" in action(0.0, name="albedo")
+
+
+def test_generic_body_in_use_for_any_scalar_name():
+    """generic_body.name and config_file put a generic body in use whenever the
+    engine reads a non-empty text from them: any scalar, and null, which it reads
+    as the text "null".
+    """
+    surface = {"surface": {"albedo": 0.05}}
+    for trigger in ({"name": 433}, {"name": True}, {"name": 4.5}, {"config_file": 7},
+                    {"name": None}):
+        cfg = {"generic_body": dict(surface, **trigger), "thermophysical": {"albedo": 0.05}}
+        issues = _by_key(config.validate(cfg))
+        assert "generic_body.surface.albedo" not in issues, (trigger, issues)
+        assert "generic_body.surface.albedo" in issues["thermophysical.albedo"][0].action, trigger
+    for off in ({"name": ""}, {"config_file": ""}, {"name": ["a"]}):
+        cfg = {"generic_body": dict(surface, **off)}
+        assert "generic_body.surface.albedo" in _by_key(config.validate(cfg)), off
+
+
+def test_builder_keys_without_their_builder():
+    """An H-matrix or Monte Carlo builder option at a non-default value is a
+    warning that it has no effect while its builder is off, and an error (not
+    offered) when the builder is on.
+    """
+    for key, value in (("use_aca", False), ("aca_tolerance", 1e-2), ("aca_max_rank", 80),
+                       ("hmatrix_threads", 4)):
+        issue = _by_key(config.validate({"radiation": {key: value}}))[f"radiation.{key}"]
+        assert [i.severity for i in issue] == ["warning"], issue
+        assert "no effect" in issue[0].message and "use_hmatrix" in issue[0].message, issue
+        on = _by_key(config.validate({"radiation": {key: value, "use_hmatrix": True}}))
+        assert [i.severity for i in on[f"radiation.{key}"]] == ["error"], on
+        # The Monte Carlo builder takes precedence over the H-matrix builder
+        mc = _by_key(config.validate({"radiation": {key: value, "use_hmatrix": True,
+                                                    "use_monte_carlo_vf": True}}))
+        assert [i.severity for i in mc[f"radiation.{key}"]] == ["warning"], mc
+    issue = _by_key(config.validate({"radiation": {"mc_rays_per_face": 10}}))
+    assert [i.severity for i in issue["radiation.mc_rays_per_face"]] == ["warning"], issue
+    on = _by_key(config.validate({"radiation": {"mc_rays_per_face": 10,
+                                                "use_monte_carlo_vf": "yes"}}))
+    assert [i.severity for i in on["radiation.mc_rays_per_face"]] == ["error"], on
+
+
+def test_exchange_selection_and_view_factor_file():
+    """exchange_selection other than all is an error (not offered in setup); a
+    view_factor_file is a warning that setup does not check it against the mesh.
+    """
+    issue = config.validate({"radiation": {"exchange_selection": "shadow"}})
+    assert [(i.key, i.severity) for i in issue] == [("radiation.exchange_selection", "error")]
+    assert "not offered in setup" in issue[0].message, issue
+    assert config.validate({"radiation": {"exchange_selection": "all"}}) == []
+    issue = config.validate({"radiation": {"view_factor_file": "a.vf"}})
+    assert [(i.key, i.severity) for i in issue] == [("radiation.view_factor_file", "warning")]
+    assert config.validate({"radiation": {"view_factor_file": ""}}) == []
+
+
+def test_null_values_and_quoted_batch_sizes():
+    """A null for a text key is read as the text "null"; for a number or bool key
+    the engine stops. A quoted negative GPU batch size is caught as the engine
+    reads it.
+    """
+    text = _by_key(config.validate({"simulation": {"start_time": None}}))["simulation.start_time"]
+    assert text[0].severity == "error" and 'the text "null"' in text[0].message, text
+    assert "stops" not in text[0].message, text
+    number = _by_key(config.validate({"simulation": {"timesteps": None}}))["simulation.timesteps"]
+    assert number[0].severity == "error" and "stops" in number[0].message, number
+    sizes = _by_key(config.validate({"thermal": {"gpu_batch_size": "-1"},
+                                     "radiation": {"gpu_batch_size": "-4"}}))
+    assert [i.severity for i in sizes["thermal.gpu_batch_size"]] == ["error"], sizes
+    assert [i.severity for i in sizes["radiation.gpu_batch_size"]] == ["warning"], sizes
+    assert config.validate({"thermal": {"gpu_batch_size": "-0x1"}})[0].severity == "error"
+
+
+def test_policy_constants():
+    """The two policy choices are one constant each, and switching either one
+    changes the verdict as named: material keys under thermophysical: block, and
+    a listed view-factor key may be raised above its default.
+    """
+    assert config.PLAIN_MATERIAL_KEY_SEVERITY == "warning"
+    assert config.VF_KEYS_ALLOWED_ABOVE_DEFAULT == ()
+    cfg = dict(MOON, thermophysical={"albedo": 0.12}, radiation={"max_neighbors": 100000})
+    assert {(i.key, i.severity) for i in config.validate(cfg)} == {
+        ("thermophysical.albedo", "warning"), ("radiation.max_neighbors", "error")}
+    saved = config.PLAIN_MATERIAL_KEY_SEVERITY, config.VF_KEYS_ALLOWED_ABOVE_DEFAULT
+    try:
+        config.PLAIN_MATERIAL_KEY_SEVERITY = "error"
+        config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = ("radiation.max_neighbors",)
+        assert {(i.key, i.severity) for i in config.validate(cfg)} == {
+            ("thermophysical.albedo", "error")}
+        lower = config.validate({"radiation": {"max_neighbors": 100}})
+        assert [(i.key, i.severity) for i in lower] == [("radiation.max_neighbors", "error")]
+    finally:
+        config.PLAIN_MATERIAL_KEY_SEVERITY, config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = saved
 
 
 TESTS = [
@@ -335,6 +719,15 @@ TESTS = [
     test_dumps_is_deterministic_and_in_engine_order,
     test_dumps_and_loads_refuse_what_they_cannot_represent,
     test_loads_reads_scalars_as_the_engine_does,
+    test_engine_env_view_factor_variables,
+    test_engine_reads_scalars_as_yaml_cpp,
+    test_albedo_pointer_names_the_albedo_map,
+    test_qb_pointer_depends_on_the_value,
+    test_generic_body_in_use_for_any_scalar_name,
+    test_builder_keys_without_their_builder,
+    test_exchange_selection_and_view_factor_file,
+    test_null_values_and_quoted_batch_sizes,
+    test_policy_constants,
 ]
 
 

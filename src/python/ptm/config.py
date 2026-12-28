@@ -21,8 +21,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import engine_defaults, engine_schema
 
-__all__ = ["Issue", "KeySpec", "NO_DEFAULT", "VF_METHOD_KEYS", "dumps", "loads", "schema",
-           "validate"]
+__all__ = ["ENGINE_ENV_VF_NAMES", "ENGINE_ENV_VF_PREFIXES", "Issue", "KeySpec", "NO_DEFAULT",
+           "VF_METHOD_KEYS", "dumps", "loads", "schema", "validate"]
 
 
 class _NoDefault:
@@ -181,6 +181,21 @@ class Issue:
     action: str
 
 
+# --- Policy: two choices that are not settled. Each is one constant. ---------
+
+#: Severity of a material key (albedo, emissivity, ks, ...) under
+#: thermophysical:, which the engine does not read. "warning": the run goes
+#: ahead without the value; "error": the config is refused until the key is
+#: removed or moved.
+PLAIN_MATERIAL_KEY_SEVERITY = "warning"
+
+#: View-factor keys of :data:`VF_METHOD_KEYS` that may be set above their
+#: engine default without an error (for example "radiation.max_neighbors",
+#: which keeps more partners per facet). Empty: any change is an error.
+VF_KEYS_ALLOWED_ABOVE_DEFAULT: Tuple[str, ...] = ()
+
+# ------------------------------------------------------------------------------
+
 #: View-factor method and accuracy keys. Setup offers the standard sparse view
 #: factors only, so a value other than the engine default is an error. The
 #: header comment of each (config_parser.h, RadiationParams) says what it changes.
@@ -202,27 +217,56 @@ VF_METHOD_KEYS = (
     "radiation.radiance_prune_eps",          # pruning in the offline assembler
 )
 
+#: Options of one builder, which the engine passes to that builder only
+#: (radiation_exchange.cpp: Monte Carlo when use_monte_carlo_vf, else the
+#: H-matrix builder when use_hmatrix). With the builder off they have no effect.
+_BUILDER_OPTIONS = {
+    "radiation.use_aca": "hmatrix",
+    "radiation.aca_tolerance": "hmatrix",
+    "radiation.aca_max_rank": "hmatrix",
+    "radiation.hmatrix_threads": "hmatrix",
+    "radiation.mc_rays_per_face": "mc",
+}
+
+_BUILDER_TEXT = {
+    "hmatrix": ("H-matrix", "radiation.use_hmatrix: true and radiation.use_monte_carlo_vf: false"),
+    "mc": ("Monte Carlo", "radiation.use_monte_carlo_vf: true"),
+}
+
 _VF_NOT_OFFERED = "not offered in setup: standard sparse view factors only"
+
+#: engine_env variables that change how view factors are built or what the
+#: radiation exchange uses, from the engine's getenv calls: every PTM_HMATRIX_*
+#: (hmatrix_view_factor.cpp, radiation_exchange.cpp, nearfield_quadrature.cpp),
+#: PTM_VF_* (nearfield_quadrature.cpp, vf_face_probe.cpp, vf_hemisphere_mc.cpp,
+#: radiation_exchange.cpp), PTM_MC_* (mc_view_factor.cpp) and
+#: PTM_VFGATE_INJECT_* (test_vf_production.cpp) name, and three single names:
+#: PTM_RADIANCE_PRUNE_EPS and PTM_EXCHANGE_SELECTION (ptm_thermal_sim.cpp), which
+#: take precedence over their config keys, and PTM_RAD_EMISSIVITY
+#: (radiation_exchange.cpp), which sets the radiosity emissivity alone.
+ENGINE_ENV_VF_PREFIXES = ("PTM_HMATRIX_", "PTM_VF_", "PTM_MC_", "PTM_VFGATE_INJECT_")
+ENGINE_ENV_VF_NAMES = ("PTM_RADIANCE_PRUNE_EPS", "PTM_EXCHANGE_SELECTION", "PTM_RAD_EMISSIVITY")
 
 #: Material keys that sit under thermophysical: in some configs. The engine
 #: reads them only under generic_body.surface (warnUnreadThermophysicalKeys in
-#: config_parser.cpp). For a built-in body, the key that sets each one, or None
-#: where there is none.
+#: config_parser.cpp). For a built-in body: the key that sets each one and the
+#: values at which that key applies (config_parser.h, ThermophysicalParams and
+#: thermal.geothermal_heat_flow), or None where there is no key.
 _PLAIN_THERMOPHYSICAL = {
-    "albedo": "thermophysical.albedo_override",
-    "emissivity": "thermophysical.emissivity_override",
-    "ks": "thermophysical.ks_override",
-    "kd": "thermophysical.kd_override",
-    "H": "thermophysical.H_override",
-    "Qb": "thermal.geothermal_heat_flow",
+    "albedo": ("thermophysical.albedo_override", ">= 0"),
+    "emissivity": ("thermophysical.emissivity_override", "> 0"),
+    "ks": ("thermophysical.ks_override", "> 0"),
+    "kd": ("thermophysical.kd_override", "> 0"),
+    "H": ("thermophysical.H_override", "> 0"),
+    "Qb": ("thermal.geothermal_heat_flow", "> 0"),
     "rhos": None,
     "rhod": None,
     "cp0": None,
     "chi": None,
 }
 
-#: generic_body.surface keys and their built-in-body key (the same table).
-_SURFACE_OVERRIDE = {f"generic_body.surface.{k}": v for k, v in _PLAIN_THERMOPHYSICAL.items()}
+#: generic_body.surface keys and their property name (the same table).
+_SURFACE_PROPERTY = {f"generic_body.surface.{k}": k for k in _PLAIN_THERMOPHYSICAL}
 
 #: Keys under generic_body: that the engine records for the reader and ignores
 #: (warnUnreadGenericBodyKeys in config_parser.cpp prints them as a note).
@@ -234,63 +278,147 @@ _GENERIC_BODY_INERT = {
     "generic_body.surface.albedo_type",
 }
 
-_TYPE_CHECK = {
-    "bool": lambda v: isinstance(v, bool),
-    "int": lambda v: isinstance(v, int) and not isinstance(v, bool),
-    "float": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
-    "str": lambda v: isinstance(v, str),
-    "dict": lambda v: isinstance(v, dict),
-}
+#: Integer keys the parser reads as long long rather than int.
+_LONG_LONG_KEYS = {"thermal.gpu_batch_size"}
 
-#: Text yaml-cpp converts to a bool, to an int, and to a double. The engine
-#: reads every scalar from its text, so a number written in quotes, or 1e-3
-#: (a string to a YAML 1.1 reader), is still read as a number.
-_CPP_BOOL = {"y", "Y", "yes", "Yes", "YES", "n", "N", "no", "No", "NO", "true", "True",
-             "TRUE", "false", "False", "FALSE", "on", "On", "ON", "off", "Off", "OFF"}
-_CPP_INT = re.compile(r"[-+]?[0-9]+|0x[0-9a-fA-F]+|0o[0-7]+")
-_CPP_FLOAT = re.compile(r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
-                        r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
+#: C++ type behind each schema type, and how a message names it.
+_CTYPE = {"bool": "bool", "int": "int", "float": "double", "str": "str"}
+_CTYPE_TEXT = {"bool": "true or false", "int": "a 32-bit integer",
+               "long long": "a 64-bit integer", "double": "a number", "str": "text"}
+
+# How yaml-cpp converts a scalar's text (node/convert.h): an integer or a
+# double through a stream with the base unset, so strtol rules with base 0 for
+# integers (a leading 0 is octal, 0x hexadecimal, 0o nothing) and libc++ strtod
+# rules for doubles (hexadecimal accepted; a decimal subnormal, an underflow and
+# an overflow fail). A leading blank fails, trailing blanks do not. .inf, .nan
+# and their case forms only as the whole text. A bool from one of 22 exact names.
+_WS = " \t\n\v\f\r"
+_INT_RANGE = {"int": (-2 ** 31, 2 ** 31 - 1), "long long": (-2 ** 63, 2 ** 63 - 1)}
+_CPP_INT = re.compile(r"([-+]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)[ \t\n\v\f\r]*")
+_CPP_DEC = re.compile(r"[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?[ \t\n\v\f\r]*")
+_CPP_HEX = re.compile(r"[-+]?0[xX]([0-9a-fA-F]+\.?[0-9a-fA-F]*|\.[0-9a-fA-F]+)"
+                      r"([pP][-+]?[0-9]+)?[ \t\n\v\f\r]*")
+_CPP_INF = {".inf": 1, ".Inf": 1, ".INF": 1, "+.inf": 1, "+.Inf": 1, "+.INF": 1,
+            "-.inf": -1, "-.Inf": -1, "-.INF": -1}
+_CPP_NAN = {".nan", ".NaN", ".NAN"}
+_CPP_TRUE = {"y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON"}
+_CPP_FALSE = {"n", "N", "no", "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF"}
+_MIN_NORMAL = 2.2250738585072014e-308
+
+_ABSENT = object()
 
 
-def _number(value: Any) -> Optional[float]:
-    """The number yaml-cpp reads from a scalar, or None if it reads none."""
-    if _TYPE_CHECK["float"](value):
-        return float(value)
-    if isinstance(value, str) and _CPP_FLOAT.fullmatch(value.strip()):
-        text = value.strip().lower().replace(".inf", "inf").replace(".nan", "nan")
-        return float(text)
-    return None
+def _double(value: float, digits: str, decimal: bool) -> Tuple[bool, Any]:
+    """Range check of a converted double: overflow fails, and so do an
+    underflow to 0 and (decimal text only) a subnormal result."""
+    if value in (float("inf"), float("-inf")):
+        return False, None
+    if value == 0.0 and digits.strip("0.xX"):
+        return False, None
+    if decimal and 0.0 < abs(value) < _MIN_NORMAL:
+        return False, None
+    return True, value
 
 
-def _engine_reads_as(want: str, value: Any) -> bool:
-    """True if yaml-cpp converts ``value`` to the C++ type behind schema type ``want``."""
-    if _TYPE_CHECK[want](value):
-        return True
+def _engine_read(ctype: str, value: Any) -> Tuple[bool, Any]:
+    """What ``as<ctype>()`` of yaml-cpp gives for a loaded config value.
+
+    Parameters
+    ----------
+    ctype : str
+        ``"int"``, ``"long long"``, ``"double"``, ``"bool"`` or ``"str"``.
+    value : object
+        Value as loaded. A str is the scalar's text; a bool, int or float
+        stands for the text :func:`dumps` writes for it; None is a null.
+
+    Returns
+    -------
+    tuple
+        ``(True, value read)``, or ``(False, None)`` where the conversion
+        throws, so the engine stops on the key.
+    """
+    if isinstance(value, (list, dict, Mapping)):
+        return False, None
+    if ctype == "str":
+        if value is None:
+            return True, "null"                    # as<std::string> of a null
+        if isinstance(value, bool):
+            return True, "true" if value else "false"
+        return True, value if isinstance(value, str) else str(value)
+    if value is None:
+        return False, None
+    if isinstance(value, bool):
+        return (True, value) if ctype == "bool" else (False, None)
+    if isinstance(value, int):
+        if ctype in _INT_RANGE:
+            low, high = _INT_RANGE[ctype]
+            return (True, value) if low <= value <= high else (False, None)
+        if ctype == "double":
+            try:
+                return _double(float(value), str(value), True)
+            except OverflowError:
+                return False, None
+        return False, None
+    if isinstance(value, float):
+        if ctype != "double":
+            return False, None
+        if value != value or value in (float("inf"), float("-inf")):
+            return True, value                     # written as .nan or .inf
+        return _double(value, repr(value), True)
     if not isinstance(value, str):
-        return False
-    text = value.strip()
-    if want == "bool":
-        return text in _CPP_BOOL
-    if want == "int":
-        return bool(_CPP_INT.fullmatch(text))
-    if want == "float":
-        return bool(_CPP_FLOAT.fullmatch(text))
-    return False
+        return False, None
+    text = value
+    if ctype == "bool":
+        if text in _CPP_TRUE:
+            return True, True
+        return (True, False) if text in _CPP_FALSE else (False, None)
+    if ctype in _INT_RANGE:
+        match = _CPP_INT.fullmatch(text)
+        if not match:
+            return False, None
+        sign, body = match.groups()
+        if body[:2] in ("0x", "0X"):
+            number = int(body[2:], 16)
+        else:
+            number = int(body, 8) if body.startswith("0") else int(body)
+        return _engine_read(ctype, -number if sign == "-" else number)
+    if ctype == "double":
+        if _CPP_DEC.fullmatch(text):
+            body = text.rstrip(_WS)
+            return _double(float(body), body.split("e")[0].split("E")[0].lstrip("+-"), True)
+        if _CPP_HEX.fullmatch(text):
+            body = text.rstrip(_WS)
+            try:
+                number = float.fromhex(body)
+            except OverflowError:
+                return False, None
+            return _double(number, body.lstrip("+-").split("p")[0].split("P")[0], False)
+        if text in _CPP_INF:
+            return True, _CPP_INF[text] * float("inf")
+        return (True, float("nan")) if text in _CPP_NAN else (False, None)
+    return False, None
 
 
-def _engine_value(want: str, value: Any) -> Any:
-    """The value the engine reads for a scalar key: text converted for number and bool keys."""
-    if not isinstance(value, str) or not _engine_reads_as(want, value):
-        return value
-    text = value.strip()
-    if want == "bool":
-        return text in {"y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON"}
-    if want == "int":
-        base = 16 if text.startswith("0x") else 8 if text.startswith("0o") else 10
-        return int(text[2:] if base != 10 else text, base)
-    if want == "float":
-        return _number(text)
-    return value
+def _ctype(key: str, schema_type: str) -> str:
+    """C++ type the parser converts a scalar key to."""
+    return "long long" if key in _LONG_LONG_KEYS else _CTYPE[schema_type]
+
+
+def _read(flat: Mapping[str, Any], key: str) -> Tuple[bool, Any]:
+    """``(readable, value)`` the engine takes for a scalar key; the engine
+    default when the key is absent (None where the schema has none)."""
+    spec = schema()[key]
+    value = flat.get(key, _ABSENT)
+    if value is _ABSENT:
+        return True, spec.default if spec.has_default else None
+    return _engine_read(_ctype(key, spec.type), value)
+
+
+def _flag(flat: Mapping[str, Any], key: str) -> bool:
+    """A bool key as the engine reads it; True if it cannot be read (the
+    engine stops on it, and the type check reports that)."""
+    ok, value = _read(flat, key)
+    return value if ok else True
 
 
 def _leaves(cfg: Mapping[str, Any], specs: Mapping[str, KeySpec],
@@ -322,20 +450,28 @@ def _leaves(cfg: Mapping[str, Any], specs: Mapping[str, KeySpec],
 
 
 def _generic_body_in_use(flat: Mapping[str, Any]) -> bool:
-    """True if the config puts a generic body in use (GenericBodyParams::isConfigured)."""
+    """True if the config puts a generic body in use (GenericBodyParams::isConfigured).
+
+    name and config_file count when the engine reads a non-empty text from
+    them: any scalar, and a null, which it reads as the text "null".
+    """
     for key, test in engine_schema.GENERIC_BODY_IN_USE:
-        value = flat.get(key)
-        if test == "set" and isinstance(value, str) and value:
-            return True
+        value = flat.get(key, _ABSENT)
+        if value is _ABSENT:
+            continue
+        if test == "set":
+            ok, text = _engine_read("str", value)
+            if ok and text:
+                return True
         if test == ">0":
-            number = _number(value)
-            if number is not None and number > 0:
+            ok, number = _engine_read("double", value)
+            if ok and number > 0:
                 return True
     return False
 
 
 def _type_issue(key: str, spec: KeySpec, value: Any) -> Optional[Issue]:
-    """Issue for a value whose type the engine's read of ``key`` does not accept, or None."""
+    """Issue for a value the engine's read of ``key`` does not accept, or None."""
     want = spec.type
     if key == "radiation.gpu_batch_size" and value == "auto":
         return None                        # config_parser.cpp: "auto" means 0
@@ -355,23 +491,39 @@ def _type_issue(key: str, spec: KeySpec, value: Any) -> Optional[Issue]:
             return Issue(key, "error", f"{key} must be a YAML list of {elem}, not "
                          f"{type(value).__name__}.",
                          f"Write it as a list, e.g. {key.rsplit('.', 1)[1]}: [...].")
-        bad = [v for v in value if not (_engine_reads_as(elem, v) if elem != "dict"
-                                        else isinstance(v, Mapping))]
+        if elem == "dict":
+            bad = [v for v in value if not isinstance(v, Mapping)]
+        elif elem == "str":
+            bad = [v for v in value if not isinstance(v, str)]
+        else:
+            bad = [v for v in value if not _engine_read(_CTYPE[elem], v)[0]]
         if bad:
             return Issue(key, "error", f"{key} holds items that are not {elem}: {bad[:3]!r}.",
                          f"Make every item a {elem}.")
         return None
+    ctype = _ctype(key, want)
     if value is None:
-        return Issue(key, "error", f"{key} has no value (null). The engine's typed read of "
-                     f"a null fails.", "Give a value or remove the key.")
-    if _engine_reads_as(want, value):
-        return None
-    if want == "str" and isinstance(value, (bool, int, float)):
+        if ctype == "str":
+            return Issue(key, "error", f'{key} has no value (null). The engine reads it as '
+                         f'the text "null".', "Give a value or remove the key.")
+        return Issue(key, "error", f"{key} has no value (null). The engine cannot read a "
+                     f"null as {_CTYPE_TEXT[ctype]}, so it stops.",
+                     "Give a value or remove the key.")
+    if ctype == "str" and isinstance(value, (bool, int, float)):
         return Issue(key, "warning", f"{key} is text, and this value was loaded as a "
                      f"{type(value).__name__}. The engine reads the text as written in the "
                      f"file.", "Quote the value to make the text explicit.")
-    return Issue(key, "error", f"{key} must be {want}, not {type(value).__name__} "
-                 f"({value!r}).", f"Give a {want} value.")
+    ok, number = _engine_read(ctype, value)
+    if not ok:
+        return Issue(key, "error", f"The engine cannot read {key} = {value!r} as "
+                     f"{_CTYPE_TEXT[ctype]}, so it stops.", f"Give {_CTYPE_TEXT[ctype]}.")
+    if ctype in _INT_RANGE and isinstance(value, str):
+        body = value.rstrip(_WS).lstrip("+-")
+        if body[:1] == "0" and body[1:2].isdigit() and number != int(value.rstrip(_WS)):
+            return Issue(key, "warning", f"The engine reads {key} = {value!r} as the octal "
+                         f"number {number}: a leading 0 makes an integer octal.",
+                         f"Write {number} if that is meant, or drop the leading 0.")
+    return None
 
 
 def _value_issues(flat: Mapping[str, Any]) -> List[Issue]:
@@ -391,17 +543,81 @@ def _value_issues(flat: Mapping[str, Any]) -> List[Issue]:
         out.append(Issue("flux_cubes.cache_files", "error",
                          "Both flux_cubes.cache_file and cache_files are set. The engine stops, "
                          "since only one can be used.", "Keep one of the two."))
-    size = flat.get("radiation.gpu_batch_size")
-    if _TYPE_CHECK["int"](size) and size < 0:
-        out.append(Issue("radiation.gpu_batch_size", "warning",
-                         "A negative radiation.gpu_batch_size is replaced by auto.",
-                         "Use 0 or auto."))
-    size = flat.get("thermal.gpu_batch_size")
-    if _TYPE_CHECK["int"](size) and size < 0:
+    if flat.get("radiation.gpu_batch_size") != "auto":
+        ok, size = _read(flat, "radiation.gpu_batch_size")
+        if ok and size is not None and size < 0:
+            out.append(Issue("radiation.gpu_batch_size", "warning",
+                             "A negative radiation.gpu_batch_size is replaced by auto.",
+                             "Use 0 or auto."))
+    ok, size = _read(flat, "thermal.gpu_batch_size")
+    if ok and size is not None and size < 0:
         out.append(Issue("thermal.gpu_batch_size", "error",
                          "thermal.gpu_batch_size is read as an unsigned size, so a negative "
                          "value wraps to a huge batch.", "Use 0 (the built-in cap) or a "
                          "positive facet count."))
+    view_factor_file = flat.get("radiation.view_factor_file", _ABSENT)
+    if view_factor_file is not _ABSENT and _engine_read("str", view_factor_file)[1]:
+        out.append(Issue("radiation.view_factor_file", "warning",
+                         "radiation.view_factor_file loads view factors from a file instead of "
+                         "building them. Setup does not yet check that the file was built for "
+                         "this mesh with standard sparse view factors.",
+                         "Check that the file matches the mesh and the standard sparse view "
+                         "factors, or remove the key to build them."))
+    ok, selection = _read(flat, "radiation.exchange_selection")
+    if ok and selection != "all":
+        out.append(Issue("radiation.exchange_selection", "error",
+                         f"radiation.exchange_selection = {selection!r} keeps the indirect flux "
+                         f"on part of the faces only: not offered in setup, which keeps it on "
+                         f"all faces.", "Remove radiation.exchange_selection (engine default "
+                         "'all')."))
+    return out
+
+
+def _vf_issue(key: str, spec: KeySpec, value: Any, flat: Mapping[str, Any]) -> Optional[Issue]:
+    """Issue for a view-factor method key away from its engine default, or None."""
+    ok, read = _engine_read(_ctype(key, spec.type), value)
+    if not ok or read == spec.default:
+        return None                        # an unreadable value is a type error
+    if key in VF_KEYS_ALLOWED_ABOVE_DEFAULT and not isinstance(read, bool) \
+            and read > spec.default:
+        return None
+    shown = f"{value!r}" if read == value else f"{value!r} (read as {read!r})"
+    builder = _BUILDER_OPTIONS.get(key)
+    if builder is not None:
+        mc_on = _flag(flat, "radiation.use_monte_carlo_vf")
+        on = mc_on if builder == "mc" else (_flag(flat, "radiation.use_hmatrix") and not mc_on)
+        if not on:
+            name, condition = _BUILDER_TEXT[builder]
+            return Issue(key, "warning", f"{key} = {shown} has no effect: it is an option of "
+                         f"the {name} view-factor builder, which runs only with {condition}.",
+                         f"Remove {key}.")
+    return Issue(key, "error", f"{key} = {shown} changes how view factors are built: "
+                 f"{_VF_NOT_OFFERED}.", f"Remove {key} (engine default {spec.default!r}).")
+
+
+def _engine_env_issues(value: Any) -> List[Issue]:
+    """Issues for the engine_env block (ConfigParser::applyEngineEnv)."""
+    if value is None or value == {}:
+        return []
+    if not isinstance(value, Mapping):
+        return [Issue("engine_env", "warning", "engine_env is not a map of NAME: value pairs, "
+                      "so the engine ignores it.", "Write it as NAME: value lines.")]
+    out = []
+    for name, setting in value.items():
+        key = f"engine_env.{name}"
+        name = str(name)
+        if name in ENGINE_ENV_VF_NAMES or name.startswith(ENGINE_ENV_VF_PREFIXES):
+            out.append(Issue(key, "error", f"engine_env.{name} changes how view factors are "
+                             f"built or what the radiation exchange uses: {_VF_NOT_OFFERED}.",
+                             f"Remove {name} from engine_env."))
+        elif isinstance(setting, (list, Mapping)):
+            out.append(Issue(key, "warning", f"The engine skips engine_env.{name}: its value "
+                             f"is not a plain scalar.", "Give a plain value, or remove it."))
+        else:
+            note = ' (a null is set as the text "null")' if setting is None else ""
+            out.append(Issue(key, "warning", f"engine_env.{name} is set in the engine's "
+                             f"environment{note} and is not checked here.",
+                             "Make sure the name and the value are what the run needs."))
     return out
 
 
@@ -410,24 +626,36 @@ def validate(cfg: Mapping[str, Any]) -> List[Issue]:
 
     Errors are what the engine stops on or reads as something else, and what
     setup does not offer. Warnings are keys the engine ignores, which change
-    nothing in the run although the config seems to set them. The checks:
+    nothing in the run although the config seems to set them, and values it
+    reads otherwise than they may be meant. Every scalar is judged by what
+    yaml-cpp, the engine's YAML reader, converts its text to. The checks:
 
     - a key the engine does not read (warning), with the closest key of the
-      same section. ``engine_env`` is free-form and not checked;
-    - a value of the wrong type for the key (error). The engine reads each
-      scalar from its text, so text it converts (``"0.1"`` or ``1e-3`` for a
-      number, ``yes`` for a bool) passes. A number or boolean for a text key
-      is a warning;
+      same section;
+    - a value of the wrong type for the key (error): text the engine cannot
+      convert, an integer out of range, a null for a number or bool (a null
+      for a text key is read as the text "null"). Text the engine converts
+      (``"0.1"`` or ``1e-3`` for a number, ``yes`` for a bool) passes. A
+      number or boolean for a text key, and an integer with a leading 0
+      (octal to the engine), are warnings;
     - a material key (albedo, emissivity, ks, kd, H, rhos, rhod, cp0, Qb, chi)
-      under ``thermophysical:``, which the engine never reads (warning). The
-      action names ``generic_body.surface.<key>`` when a generic body is in
-      use, otherwise the override key for a built-in body, or says that the
-      property cannot be set on a built-in body;
+      under ``thermophysical:``, which the engine never reads (severity
+      :data:`PLAIN_MATERIAL_KEY_SEVERITY`). The action names
+      ``generic_body.surface.<key>`` when a generic body is in use, otherwise
+      the key that sets the property on a built-in body for this value, or
+      says there is none;
     - a ``generic_body`` key set while no generic body is in use, which a
-      built-in body ignores (warning), with the override key for the
+      built-in body ignores (warning), with the same action for the
       ``surface`` keys;
     - a view-factor method or accuracy key (:data:`VF_METHOD_KEYS`) at a
-      value other than the engine default (error, not offered in setup);
+      value other than the engine default (error, not offered in setup;
+      keys in :data:`VF_KEYS_ALLOWED_ABOVE_DEFAULT` may be raised). An
+      option of the H-matrix or Monte Carlo builder while that builder is
+      off is a warning that it has no effect. ``exchange_selection`` other
+      than ``all`` is an error, and ``view_factor_file`` a warning;
+    - an ``engine_env`` variable of the view-factor and radiation families
+      (:data:`ENGINE_ENV_VF_PREFIXES`, :data:`ENGINE_ENV_VF_NAMES`) is an
+      error; any other variable is a warning that it is not checked;
     - the parser's own checks on ``semi_axes_km``, ``cache_file`` with
       ``cache_files``, and negative GPU batch sizes.
 
@@ -457,6 +685,7 @@ def validate(cfg: Mapping[str, Any]) -> List[Issue]:
     for path, value in paths.items():
         key = ".".join(path)
         if path[0] == "engine_env":
+            issues.extend(_engine_env_issues(value))
             continue
         if any("." in part for part in path):
             issues.append(Issue(key, "warning", f"The key {'.'.join(repr(p) for p in path)} "
@@ -467,31 +696,30 @@ def validate(cfg: Mapping[str, Any]) -> List[Issue]:
         if spec is None:
             if value in ({}, None) and any(k.startswith(key + ".") for k in specs):
                 continue                   # an empty known section sets nothing
-            issues.append(_unknown_key_issue(key, specs, sections, generic))
+            issues.append(_unknown_key_issue(key, value, specs, sections, generic, flat))
             continue
         issue = _type_issue(key, spec, value)
         if issue is not None:
             issues.append(issue)
         if key.startswith("generic_body.") and spec.read_when and not generic:
-            override = _SURFACE_OVERRIDE.get(key)
-            action = ("Set generic_body.name (or another key of the generic-body test) to "
-                      "use a generic body, or remove the key.")
-            if key in _SURFACE_OVERRIDE:
-                action = (f"On a built-in body use {override}." if override else
-                          "A built-in body has no key for this property.") + \
-                    " For a generic body, set generic_body.name."
+            action = ("Set generic_body.name (or config_file, orbit.semi_major_axis_au or "
+                      "spin.period_hours) to use a generic body, or remove the key.")
+            if key in _SURFACE_PROPERTY:
+                action = (_builtin_action(_SURFACE_PROPERTY[key], value, flat)
+                          + " For a generic body, set generic_body.name.")
             issues.append(Issue(key, "warning", f"{key} is set but no generic body is in use, "
                                 f"so the engine ignores it.", action))
-        if key in VF_METHOD_KEYS and _engine_value(spec.type, value) != spec.default:
-            issues.append(Issue(key, "error", f"{key} = {value!r} changes how view factors are "
-                                f"built: {_VF_NOT_OFFERED}.", f"Remove {key} (engine default "
-                                f"{spec.default!r})."))
+        if key in VF_METHOD_KEYS:
+            issue = _vf_issue(key, spec, value, flat)
+            if issue is not None:
+                issues.append(issue)
     issues.extend(_value_issues(flat))
     return sorted(issues, key=lambda i: (i.key, i.severity, i.message))
 
 
-def _unknown_key_issue(key: str, specs: Mapping[str, KeySpec], sections: Iterable[str],
-                       generic: bool) -> Issue:
+def _unknown_key_issue(key: str, value: Any, specs: Mapping[str, KeySpec],
+                       sections: Iterable[str], generic: bool,
+                       flat: Mapping[str, Any]) -> Issue:
     """Issue for a key the engine does not read."""
     section, _, leaf = key.partition(".")
     if section not in sections:
@@ -503,7 +731,7 @@ def _unknown_key_issue(key: str, specs: Mapping[str, KeySpec], sections: Iterabl
     if section == "thermophysical":
         name = leaf[len("use_default_"):] if leaf.startswith("use_default_") else leaf
         if name in _PLAIN_THERMOPHYSICAL:
-            return _plain_thermophysical_issue(key, leaf, name, generic)
+            return _plain_thermophysical_issue(key, leaf, name, value, generic, flat)
     parent, _, name = key.rpartition(".")
     siblings = {k.rpartition(".")[2]: k for k in specs if k.rpartition(".")[0] == parent}
     close = difflib.get_close_matches(name, list(siblings), n=1, cutoff=0.75)
@@ -512,19 +740,43 @@ def _unknown_key_issue(key: str, specs: Mapping[str, KeySpec], sections: Iterabl
     return Issue(key, "warning", f"The engine does not read {key}, so it has no effect.", hint)
 
 
-def _plain_thermophysical_issue(key: str, leaf: str, name: str, generic: bool) -> Issue:
+def _builtin_action(name: str, value: Any, flat: Mapping[str, Any]) -> str:
+    """Action for material property ``name`` = ``value`` meant for a built-in body."""
+    entry = _PLAIN_THERMOPHYSICAL[name]
+    if entry is None:
+        return f"A built-in body has no key for {name}. Remove it."
+    key, bound = entry
+    ok, number = _engine_read("double", value)
+    if ok and not (number >= 0 if bound == ">= 0" else number > 0):
+        below = "< 0" if bound == ">= 0" else "<= 0"
+        return (f"A built-in body has no key that sets {name} {below}; the body's value "
+                f"applies. Remove it.")
+    action = f"On a built-in body use {key}."
+    if name == "albedo":
+        steps = []
+        if _flag(flat, "illumination.use_albedo_map"):
+            steps.append("set illumination.use_albedo_map: false")
+        if _read(flat, "illumination.albedo_map")[1]:
+            steps.append("remove illumination.albedo_map")
+        if steps:
+            action += (" Also " + " and ".join(steps) + ": a per-face albedo map otherwise "
+                       "sets the absorbed solar flux, and the override only seeds the spin-up "
+                       "and fills the faces the map does not cover.")
+    return action
+
+
+def _plain_thermophysical_issue(key: str, leaf: str, name: str, value: Any, generic: bool,
+                                flat: Mapping[str, Any]) -> Issue:
     """Issue for a material key under thermophysical:, which the engine does not read."""
+    severity = PLAIN_MATERIAL_KEY_SEVERITY
     message = (f"The engine does not read {key}: material properties are read only under "
                f"generic_body.surface.")
     if leaf != name:
-        return Issue(key, "warning", message, "Remove it. Only use_default_albedo is read "
+        return Issue(key, severity, message, "Remove it. Only use_default_albedo is read "
                      "among the use_default_ keys.")
     if generic:
-        return Issue(key, "warning", message, f"Set generic_body.surface.{name} instead.")
-    override = _PLAIN_THERMOPHYSICAL[name]
-    if override is None:
-        return Issue(key, "warning", message, f"A built-in body has no key for {name}. Remove it.")
-    return Issue(key, "warning", message, f"On a built-in body use {override}.")
+        return Issue(key, severity, message, f"Set generic_body.surface.{name} instead.")
+    return Issue(key, severity, message, _builtin_action(name, value, flat))
 
 
 # --------------------------------------------------------------------------
@@ -540,10 +792,13 @@ def _yaml():
     """PyYAML with a loader and a dumper that follow the engine's reading of scalars.
 
     The loader resolves plain scalars by the YAML 1.2 core schema, as yaml-cpp
-    does: no timestamps, booleans only from true/false, integers in decimal,
-    0o and 0x, and 1e-3 a float. The dumper quotes a string that either YAML
-    1.1 or 1.2 would read as something else, so the text reads back the same
-    in PyYAML and in the engine.
+    does: no timestamps, booleans only from true/false, and 1e-3 a float. An
+    integer is loaded from decimal or 0x text only. An integer written with a
+    leading 0 (``010``) or with 0o stays text, since the engine's reading of it
+    depends on the key: octal for an integer key, decimal for a number key,
+    and no number at all for 0o (see :func:`validate`). The dumper quotes a
+    string that either YAML 1.1 or 1.2 would read as something else, so the
+    text reads back the same in PyYAML and in the engine.
     """
     if _YAML:
         return _YAML["yaml"], _YAML["loader"], _YAML["dumper"]
@@ -559,21 +814,29 @@ def _yaml():
          list("-+.0123456789")),
     )
 
+    # What the loader turns into numbers: no leading-0 or 0o integer (see above)
+    leading_zero = r"(?![-+]?0[0-9]+$)"
+    loaded = (
+        core[0],
+        (tags["int"], re.compile(r"^(?:[-+]?(?:0|[1-9][0-9]*)|0x[0-9a-fA-F]+)$"),
+         list("-+0123456789")),
+        (tags["float"], re.compile("^" + leading_zero + core[2][1].pattern[1:]),
+         list("-+.0123456789")),
+    )
+
     class Loader(yaml.SafeLoader):
-        """YAML 1.2 core scalar resolution."""
+        """YAML 1.2 core scalar resolution, integers as above."""
 
     Loader.yaml_implicit_resolvers = {
         first: [(tag, rx) for tag, rx in rules if tag not in tags.values()]
         for first, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()}
-    for tag, rx, first in core:
+    for tag, rx, first in loaded:
         Loader.add_implicit_resolver(tag, rx, first)
 
     def construct_int(loader, node):
         text = loader.construct_scalar(node)
         if text.startswith("0x"):
             return int(text[2:], 16)
-        if text.startswith("0o"):
-            return int(text[2:], 8)
         return int(text, 10)
 
     Loader.add_constructor(tags["int"], construct_int)
