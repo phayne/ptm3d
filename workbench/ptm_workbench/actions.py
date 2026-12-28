@@ -247,7 +247,7 @@ def parse_export_request(kind: str, body: Dict[str, Any], library: Library) -> E
         else:
             step = _integer(body.get("step"), "step")
             if step not in set(spec.steps):
-                raise RefusedError(f"{field_name} was not written at step {step}.")
+                raise RefusedError(f"{field_name} has no stored frame at step {step}.")
             request.step = step
         title = body.get("title")
         if title is not None:
@@ -268,9 +268,9 @@ def parse_export_request(kind: str, body: Dict[str, Any], library: Library) -> E
                                f"{MAX_ANIMATION_FRAMES}. Raise the stride.")
         missing = sorted(set(steps) - set(spec.steps))
         if missing:
-            raise RefusedError(f"{field_name} was not written at {len(missing)} of the "
+            raise RefusedError(f"{field_name} has no stored frame at {len(missing)} of the "
                                f"{len(steps)} steps, first {missing[0]}. Choose steps it "
-                               f"was written at.")
+                               f"has a frame at.")
         fps = _number(body.get("fps", 10), "frames per second")
         if not 0.1 <= fps <= 60:
             raise RefusedError(f"frames per second must be in 0.1 to 60, got {fps:g}.")

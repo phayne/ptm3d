@@ -341,7 +341,7 @@ export class CompareViewer extends RunViewer {
     const stepB = this._pairOf(this.step);
     const va = valueAt(series.a, this.step), vb = valueAt(series.b, stepB);
     const u = this.fieldSpec.units_display ? ` ${this.fieldSpec.units_display}` : '';
-    const show = v => (v === null ? 'not written' : formatValue(v) + u);
+    const show = v => (v === null ? 'no stored frame' : formatValue(v) + u);
     // Both are float32 values; their difference in JavaScript's float64 is the one ptm.compare computes.
     const diff = va !== null && vb !== null ? formatValue(vb - va) + u : 'none';
     els.pickValue.textContent = `A at step ${this.step}: ${show(va)}. B at step ${stepB === null ? 'not paired' : stepB}: ${show(vb)}. B - A: ${diff}.`;
