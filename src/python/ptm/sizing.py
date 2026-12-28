@@ -221,9 +221,11 @@ def estimate(config: Union[str, Path, Mapping[str, Any]], *,
       rows and, for the sparse format, its nonzeros in its header. A matrix
       the engine is to build has no size before it is built.
 
-    Text files (``time_steps.txt``, ``metadata.txt``, ``provenance.txt``,
-    the engine log) are a few kilobytes and not counted, nor are the outputs
-    listed in :attr:`Estimate.not_counted`.
+    Text files are not counted: ``time_steps.txt`` and ``body_positions.csv``
+    take about 130 bytes per output step between them, and
+    ``metadata.txt``, ``provenance.txt``, ``config_used.yaml`` and
+    ``run_complete.txt`` a few kilobytes. Nor are the engine log and the
+    outputs listed in :attr:`Estimate.not_counted`.
 
     Parameters
     ----------
