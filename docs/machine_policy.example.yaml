@@ -17,6 +17,11 @@
 #   require_machine_policy: false  # true: refuse GPU jobs while no policy can be read
 #   gpu:
 #     max_concurrent: 1            # GPU jobs at a time without a policy
+#   remote_hosts:                  # hosts whose jobs the workbench monitor lists (ptm.remote)
+#     - name: lab
+#       ssh_target: me@lab.example.org
+#       repo_or_install: ~/src/ptm3d
+#       roots: [~/runs]
 #
 # Check a configuration without launching anything with
 #   python3 -c "from ptm import jobs; print(jobs.gpu_admission('run.yaml'))"
@@ -73,3 +78,9 @@ gpu:
 
   # GPU jobs at a time on this machine, in place of the user setting.
   max_concurrent: 1
+
+# The workbench monitor (python -m ptm_workbench.monitor) reads this block; GPU
+# admission ignores it.
+monitor:
+  # Alert on the monitor page when the watched folder has less free space [GiB].
+  disk_floor_gib: 50

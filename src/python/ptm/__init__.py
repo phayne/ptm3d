@@ -14,7 +14,7 @@ installs the packages ``damit`` (DAMIT shape models) and ``horizons`` (JPL
 HORIZONS ephemerides and body configurations).
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = ["Results", "Sweep", "__version__", "campaign", "cli", "engine_config", "jobs",
            "paths", "plots", "readers", "results", "run", "runs", "sweep"]
