@@ -5,10 +5,12 @@ Every preset on every body and window is built and checked: the identity keys
 are written, ``ptm.config.validate`` finds nothing, no view-factor key, thermal
 time-step key or GPU run is written, and the spin-up comes only from the one
 table ``SPINUP``. The window lengths come from the engine's body table (the
-Moon's seasonal year is the eclipse year the engine uses, and Mercury has no
-seasonal window), and the output cadence is min(1 h, solar day / 96). The
+Moon's seasonal year is the eclipse year the engine uses; Mercury and Europa
+have no seasonal window), and the output cadence is min(1 h, solar day / 96). The
 Moon and Europa presets differ from the shipped quickstarts only in the
-documented keys, each with a reason. A changed engine default for a key the
+documented keys, each with a reason. Each albedo reason states what the key
+does on that body, and a setup outside what its spin-up was tested on (a finer
+mesh, another Europa start date, another albedo law) warns. A changed engine default for a key the
 preset does not write changes nothing it writes, and ``Setup.script()`` run in
 a fresh interpreter writes the same bytes. The script prints PASS, FAIL or
 ERROR per test and exits 1 if any test fails, else 0.
@@ -117,7 +119,8 @@ def test_identity_keys_on_every_body_and_window():
 def test_validate_finds_nothing_on_every_preset():
     """ptm.config.validate gives no error and no warning on any body x window."""
     setups = _all_setups()
-    assert len(setups) == 3 * len(IMPLEMENTED_BODIES) - 1, len(setups)     # no Mercury seasonal
+    # No seasonal window on Mercury or Europa.
+    assert len(setups) == 3 * len(IMPLEMENTED_BODIES) - 2, len(setups)
     for setup in setups:
         assert setup.issues == [], (setup.body, setup.window, setup.issues)
         assert config.validate(setup.config) == []
@@ -165,26 +168,44 @@ def test_window_lengths_and_cadence():
     assert ("simulation.timesteps", 30, "user") in [c[:3] for c in custom.changed]
     moon = presets.build("global_body", body="Moon", window="seasonal").config["simulation"]
     assert moon["duration_days"] == presets.MOON_ECLIPSE_YEAR_DAYS == 346.62
-    europa = presets.build("global_body", body="Europa", window="seasonal")
-    assert europa.config["simulation"]["duration_days"] == \
-        body_capabilities.heliocentric_period_days("Europa")
-    reason = dict((k, r) for k, _, _, r in europa.changed)["simulation.duration_days"]
-    assert "1,220 solar days" in reason and "long run" in reason, reason
     # The engine's seasonal period of the Moon is the same eclipse year.
     sim_cpp = (REPO_ROOT / "src/cpp/main/ptm_thermal_sim.cpp").read_text()
     literals = set(re.findall(r"is_moon \? ([0-9.]+) \* 86400", sim_cpp))
     assert literals == {"346.62"}, literals
 
 
-def test_mercury_seasonal_refused_with_the_reason():
-    """Mercury's year is shorter than its solar day, so no seasonal window; the reason says so."""
+def test_seasonal_refused_on_mercury_and_europa_with_the_reason():
+    """No seasonal window on Mercury (year < day) or Europa (column too short), with reasons."""
     exc = _raises(lambda: presets.build("global_body", body="Mercury", window="seasonal"),
                   "87.969 d", "175.938 d", "shorter than its solar day", "diurnal window")
     options = {o.kind: o for o in presets.model_types("Mercury")[0].windows("Mercury")}
     assert options["seasonal"].offered is False and options["seasonal"].reason == str(exc)
     assert options["diurnal"].offered and options["custom"].offered
-    for body in ("Moon", "Europa"):
-        assert all(o.offered for o in presets.model_types(body)[0].windows(body)), body
+    europa_text = (
+        "Europa's seasons follow Jupiter's 11.86-year orbit (subsolar latitude within about "
+        "3°, solar flux varying about 22%). The engine sizes the ground column from Europa's "
+        "3.55 d day (0.53 m, under half the 1.2 m seasonal skin depth) and spins up for about "
+        "227 days, so a one-Jupiter-year run would not represent the seasonal temperature "
+        "wave. Use a custom window if you need one.")
+    exc = _raises(lambda: presets.build("global_body", body="Europa", window="seasonal"))
+    assert str(exc) == europa_text, str(exc)
+    options = {o.kind: o for o in presets.model_types("Europa")[0].windows("Europa")}
+    assert options["seasonal"].offered is False and options["seasonal"].reason == europa_text
+    assert options["diurnal"].offered and options["custom"].offered
+    # 227 days is the preset's spin-up, 64 orbits of the engine's 3.55 d day.
+    orbits = presets.SPINUP["global_body/Europa"]["equilibration_orbits"]
+    assert round(orbits * body_capabilities.solar_day_days("Europa")) == 227
+    # A custom window of one Jupiter year is still built, as the refusal says.
+    year = body_capabilities.heliocentric_period_days("Europa")
+    custom = presets.build("global_body", body="Europa", window="custom",
+                           choices={"duration_days": year})
+    assert custom.config["simulation"]["duration_days"] == year
+    assert all(o.offered for o in presets.model_types("Moon")[0].windows("Moon"))
+    # Every body whose engine year is not its orbit around the Sun has its own refusal text.
+    for body in IMPLEMENTED_BODIES:
+        if body_capabilities.capability_for(body)["year_days"] != \
+                body_capabilities.heliocentric_period_days(body):
+            assert body in presets._SEASONAL_REFUSED, body
 
 
 def test_quickstart_differences_are_documented():
@@ -235,7 +256,8 @@ def test_one_copy_of_defaults():
             return value + "_changed"
         return value
 
-    builds = [("Moon", "diurnal", None), ("Europa", "seasonal", None),
+    builds = [("Moon", "seasonal", None),
+              ("Europa", "diurnal", {"resolution": 5, "start_time": "2025-06-01T00:00:00"}),
               ("Mercury", "custom", {"duration_days": 3.0, "threads": 2})]
     before = [presets.build("global_body", body=b, window=w, choices=c) for b, w, c in builds]
     written = set().union(*(_flat(s.config) for s in before))
@@ -381,6 +403,233 @@ def test_body_without_a_row_is_refused():
         _raises(lambda: presets.model_types()[0].windows("Mercury"), "no preset for Mercury")
     finally:
         presets._BODY_ROWS["Mercury"] = row
+    law = presets.ALBEDO_LAW.pop("global_body/Mercury")
+    try:
+        _raises(lambda: presets.build("global_body", body="Mercury"),
+                "No albedo law chosen for global_body/Mercury")
+    finally:
+        presets.ALBEDO_LAW["global_body/Mercury"] = law
+
+
+def _reasons(setup):
+    """``{key: reason}`` of Setup.changed."""
+    return {key: reason for key, _, _, reason in setup.changed}
+
+
+def _issues(setup, key):
+    """The issues of a setup about one key."""
+    return [i for i in setup.issues if i.key == key]
+
+
+def test_albedo_law_reasons_state_the_true_effect():
+    """Each body's albedo reason names the law the key selects; the Moon's choice is pending."""
+    assert set(presets.ALBEDO_LAW) == set(presets.SPINUP), presets.ALBEDO_LAW.keys()
+    for key, row in presets.ALBEDO_LAW.items():
+        assert set(row) == {"incidence_angle_albedo", "status", "spinup_tested_with"}, row
+        # The spin-up length was tested with the law the preset writes. Flipping a law
+        # means testing the spin-up again and changing spinup_tested_with with it.
+        assert row["incidence_angle_albedo"] is row["spinup_tested_with"], key
+    want = {"Moon": (True, "pending-decision"), "Europa": (True, "reviewed"),
+            "Mercury": (False, "reviewed")}
+    for body, (law, status) in want.items():
+        row = presets.ALBEDO_LAW[f"global_body/{body}"]
+        assert (row["incidence_angle_albedo"], row["status"]) == (law, status), (body, row)
+    key = "thermophysical.incidence_angle_albedo"
+    moon = presets.build("global_body", body="Moon")
+    reason = _reasons(moon)[key]
+    for words in ("Hapke", "Moon quickstart", "Hayne et al. (2017) Eq. A8", "Diviner",
+                  "a = 0.06, b = 0.25", "10.8 K warmer at 60 deg", "38.7 K warmer near the poles",
+                  "pending decision"):
+        assert words in reason, (words, reason)
+    assert "14 K" not in reason, reason
+    assert "Albedo law: Hapke (incidence_angle_albedo true), status: pending-decision." in \
+        moon.header, moon.header
+    europa = _reasons(presets.build("global_body", body="Europa"))[key]
+    for words in ("Hapke", "0.50 at normal incidence", "0.60 at 60 deg",
+                  "about 7 K colder at 60 deg noon", "constant 0.5", "not fitted to Europa data"):
+        assert words in europa, (words, europa)
+    assert "pending" not in europa, europa
+    mercury_setup = presets.build("global_body", body="Mercury")
+    mercury = _reasons(mercury_setup)[key]
+    for words in ("Hayne et al. (2017) Eq. A8 form", "a = 0.02, b = 0", "0.07 at normal incidence",
+                  "0.117 at 60 deg", "0.23 at grazing", "no stated Mercury provenance"):
+        assert words in mercury, (words, mercury)
+    assert not mercury.startswith("Constant albedo") and "pending" not in mercury, mercury
+    assert "Albedo law: engine default (incidence_angle_albedo false), status: reviewed." in \
+        mercury_setup.header, mercury_setup.header
+    # Flipping the Moon to the engine default is one value; its reason is already written,
+    # and until the spin-up is tested again with it the setup warns.
+    row = presets.ALBEDO_LAW["global_body/Moon"]
+    saved = dict(row)
+    row["incidence_angle_albedo"] = False
+    try:
+        flipped = presets.build("global_body", body="Moon")
+    finally:
+        row.clear()
+        row.update(saved)
+    assert flipped.config["thermophysical"]["incidence_angle_albedo"] is False
+    sources = {k: s for k, _, s, _ in flipped.changed}
+    assert sources[key] == "identity", sources[key]
+    reason = _reasons(flipped)[key]
+    assert reason.startswith("Engine default: the Hayne et al. (2017) Eq. A8 law"), reason
+    for words in ("Hapke", "10.8 K warmer at 60 deg", "38.7 K warmer near the poles",
+                  "pending decision"):
+        assert words in reason, (words, reason)
+    issues = _issues(flipped, key)
+    assert len(issues) == 1 and issues[0].severity == "warning", flipped.issues
+    assert "tested with incidence_angle_albedo true" in issues[0].message, issues[0]
+    assert _issues(moon, key) == []
+
+
+def test_spinup_evidence_text():
+    """Moon evidence: four dates and the pending alternative; Europa: one date; values unchanged."""
+    moon = presets.SPINUP["global_body/Moon"]["evidence"]
+    for words in ("four start dates", "2026-04-05 + k * 86.655 d", "16 orbits 0.235 K",
+                  "32 orbits 0.023 K", "64 vs 128: 0.0004 K",
+                  "alternative pending: seed_seasonal auto with 16 orbits, 0.127 K"):
+        assert words in moon, (words, moon)
+    europa = presets.SPINUP["global_body/Europa"]["evidence"]
+    assert "one start date (2025-01-01, near a Jupiter solstice)" in europa, europa
+    for body, orbits in FIRST_CUT_SPINUP.items():
+        row = presets.SPINUP[f"global_body/{body}"]
+        assert row["equilibration_orbits"] == orbits and row["seed_seasonal"] is None, row
+
+
+def _engine_icosphere_polar_latitudes(levels):
+    """Largest |latitude| of a face centroid of the engine's icosphere at each level [deg].
+
+    The 12 vertices and 20 faces are read from the engine source and subdivided the way it
+    does (edge midpoints pushed out to the unit sphere).
+    """
+    text = (REPO_ROOT / "src/cpp/mesh/mesh_utils.cpp").read_text()
+    body = text[text.index("void MeshUtils::createIcosphereMesh"):]
+    body = body[:body.index("for (int i = 0; i < resolution")]
+    t = (1.0 + math.sqrt(5.0)) / 2.0
+    space = {"t": t, "norm": math.sqrt(1.0 + t * t)}
+    vert_text = body[body.index("vertices = {"):body.index("};")]
+    verts = [tuple(eval(part, space) for part in row.split(","))      # noqa: S307
+             for row in re.findall(r"\{([^{}]+)\}", vert_text)]
+    face_text = body[body.index("faces = {"):]
+    faces = [tuple(int(p) for p in row.split(","))
+             for row in re.findall(r"\{(\d+, \d+, \d+)\}", face_text)]
+    assert len(verts) == 12 and len(faces) == 20, (len(verts), len(faces))
+    out = {}
+    for level in range(1, max(levels) + 1):
+        cache, new = {}, []
+
+        def mid(a, b):
+            key = (min(a, b), max(a, b))
+            if key not in cache:
+                m = [(verts[a][k] + verts[b][k]) / 2 for k in range(3)]
+                r = math.sqrt(sum(c * c for c in m))
+                verts.append(tuple(c / r for c in m))
+                cache[key] = len(verts) - 1
+            return cache[key]
+
+        for a, b, c in faces:
+            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+            new += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
+        faces = new
+        best = 0.0
+        for face in faces:
+            cen = [sum(verts[v][k] for v in face) / 3 for k in range(3)]
+            r = math.sqrt(sum(c * c for c in cen))
+            best = max(best, abs(math.degrees(math.asin(cen[2] / r))))
+        out[level] = best
+    return out
+
+
+def test_resolution_above_tested_warned():
+    """A level above the tested one warns about polar spin-up; a level above 6 about the size."""
+    measured = _engine_icosphere_polar_latitudes(range(1, 6))
+    for level, lat in measured.items():
+        assert abs(presets._polar_face_latitude(level) - lat) < 5e-4, (level, lat)
+    # The levels past the table halve the gap to the pole, as the table does.
+    for level in (8, 9, 10):
+        gap = 90.0 - presets._polar_face_latitude(level)
+        assert abs(2 * gap - (90.0 - presets._polar_face_latitude(level - 1))) < 2e-3, level
+    moon = presets.build("global_body", body="Moon", choices={"resolution": 4})
+    issues = _issues(moon, "mesh.resolution")
+    assert len(issues) == 1 and issues[0].severity == "warning", moon.issues
+    assert issues[0].message == (
+        "The spin-up length (32 orbits) was tested on icosphere level 3, whose faces nearest "
+        "the poles are at 85.1° latitude. At level 4 they reach 87.5°, where the ground stays "
+        "colder and settles more slowly, so polar temperatures may not have settled."), issues[0]
+    assert issues[0].action == (
+        "Before using results poleward of 85°, run again with thermal.equilibration_orbits = 64 "
+        "and check that polar temperatures change by less than 0.5 K."), issues[0]
+    europa = presets.build("global_body", body="Europa", choices={"resolution": 5})
+    issues = _issues(europa, "mesh.resolution")
+    assert len(issues) == 1, europa.issues
+    assert "(64 orbits) was tested on icosphere level 4" in issues[0].message
+    assert "at 87.5° latitude. At level 5 they reach 88.8°" in issues[0].message
+    assert "poleward of 88°" in issues[0].action and "= 128 " in issues[0].action
+    for body, level in (("Moon", 3), ("Moon", 1), ("Europa", 4), ("Mercury", 2)):
+        setup = presets.build("global_body", body=body, choices={"resolution": level})
+        assert setup.issues == [], (body, level, setup.issues)
+    # Above level 6: the face count and the disk the window writes.
+    assert len(_issues(presets.build("global_body", body="Moon",
+                                     choices={"resolution": 6}), "mesh.resolution")) == 1
+    big = presets.build("global_body", body="Moon", choices={"resolution": 7})
+    issues = _issues(big, "mesh.resolution")
+    assert len(issues) == 2, big.issues
+    size = issues[1]
+    assert size.severity == "warning"
+    assert size.message == (
+        "Icosphere level 7 has 327,680 faces (20 x 4^7). At about 31 B per face per output "
+        "frame (measured on the engine's binary output), the 709 frames of this window write "
+        "about 7.2 GB."), size
+    assert "level 6 or lower" in size.action, size
+
+
+def test_europa_start_date_warned():
+    """Only Europa warns on a start date other than the one its spin-up was tested at."""
+    europa = presets.build("global_body", body="Europa",
+                           choices={"start_time": "2025-07-01T00:00:00"})
+    issues = _issues(europa, "simulation.start_time")
+    assert len(issues) == 1 and issues[0].severity == "warning", europa.issues
+    assert issues[0].message.startswith(
+        "The spin-up length was tested at one start date (2025-01-01, near a Jupiter "
+        "solstice). At other Jupiter seasons the faces near the poles see a different grazing "
+        "Sun"), issues[0]
+    assert "thermal.equilibration_orbits = 128" in issues[0].action, issues[0]
+    same = presets.build("global_body", body="Europa", window="custom",
+                         choices={"start_time": "2025-01-01T00:00:00", "duration_days": 2.0})
+    assert _issues(same, "simulation.start_time") == [], same.issues
+    for body in ("Moon", "Mercury"):
+        other = presets.build("global_body", body=body,
+                              choices={"start_time": "2027-02-03T00:00:00"})
+        assert other.issues == [], (body, other.issues)
+
+
+def test_cadence_resolution_and_window_text():
+    """Europa's eclipse note; no laptop claim; the nits on day, article, eclipse year and map."""
+    key = "simulation.timesteps"
+    eclipse = ("The 2.5 h Jupiter eclipse each orbit is sampled by about three frames; for "
+               "eclipse cooling use 1-minute steps (examples/quickstart_europa_eclipse.yaml).")
+    assert (REPO_ROOT / "examples/quickstart_europa_eclipse.yaml").is_file()
+    europa = presets.build("global_body", body="Europa")
+    assert _reasons(europa)[key].endswith(eclipse), _reasons(europa)[key]
+    custom = presets.build("global_body", body="Europa", window="custom",
+                           choices={"duration_days": 7.1})
+    assert _reasons(custom)[key].endswith(eclipse)
+    assert "eclipse" not in _reasons(presets.build("global_body", body="Moon"))[key]
+    for setup in _all_setups() + [presets.build("global_body", body="Moon",
+                                                choices={"resolution": 5})]:
+        for k, reason in _reasons(setup).items():
+            assert "laptop" not in reason, (setup.body, k, reason)
+        res = _reasons(setup)["mesh.resolution"]
+        default_diurnal = setup.window == "diurnal" and "resolution" not in setup.choices
+        assert ("under a minute on 8 CPU threads" in res) is default_diurnal, (setup.window, res)
+    moon = _reasons(presets.build("global_body", body="Moon"))
+    assert moon["simulation.duration_days"].startswith("One solar day of the Moon ("), moon
+    assert "One solar day of Europa (the engine's 3.55 d day" in \
+        _reasons(europa)["simulation.duration_days"]
+    seasonal = _reasons(presets.build("global_body", body="Moon", window="seasonal"))
+    assert ("solar distance cycles over 365.26 d, so the window covers 95% of it" in
+            seasonal["simulation.duration_days"]), seasonal
+    assert "no leading/trailing albedo contrast" in _reasons(europa)["illumination.use_albedo_map"]
+    assert "leading/trailing" not in moon["illumination.use_albedo_map"]
 
 
 TESTS = [
@@ -389,7 +638,12 @@ TESTS = [
     test_validate_finds_nothing_on_every_preset,
     test_no_view_factor_thermal_dt_or_gpu_key,
     test_window_lengths_and_cadence,
-    test_mercury_seasonal_refused_with_the_reason,
+    test_seasonal_refused_on_mercury_and_europa_with_the_reason,
+    test_albedo_law_reasons_state_the_true_effect,
+    test_spinup_evidence_text,
+    test_resolution_above_tested_warned,
+    test_europa_start_date_warned,
+    test_cadence_resolution_and_window_text,
     test_quickstart_differences_are_documented,
     test_one_copy_of_defaults,
     test_changed_lists_every_key_with_source_and_reason,

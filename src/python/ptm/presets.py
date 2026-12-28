@@ -32,9 +32,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from . import body_capabilities, config
 from .body_table import IMPLEMENTED_BODIES
 
-__all__ = ["FRAMES_PER_SOLAR_DAY", "GLOBAL_BODY", "MAX_CADENCE_HOURS", "MOON_ECLIPSE_YEAR_DAYS",
-           "ModelType", "PresetError", "SPINUP", "Setup", "WINDOWS", "WindowOption", "build",
-           "cadence_hours", "model_types", "recommended_timesteps"]
+__all__ = ["ALBEDO_LAW", "FRAMES_PER_SOLAR_DAY", "GLOBAL_BODY", "MAX_CADENCE_HOURS",
+           "MOON_ECLIPSE_YEAR_DAYS", "ModelType", "PresetError", "SPINUP", "Setup", "WINDOWS",
+           "WindowOption", "build", "cadence_hours", "model_types", "recommended_timesteps"]
 
 #: Model type id of a global body.
 GLOBAL_BODY = "global_body"
@@ -61,24 +61,32 @@ MOON_ECLIPSE_YEAR_DAYS = 346.62
 # reference run (valid when it agrees with half its length to 0.1 K) by the
 # largest change of surface temperature at any face and any output frame,
 # with a bar of 0.5 K. seed_seasonal None means the key is not written.
+#
+# The Moon's pending alternative, seed_seasonal auto with 16 orbits, has two
+# limits that the 32-orbit value does not: the engine applies "auto" only to
+# windows shorter than 173.3 d (ptm_thermal_sim.cpp, seed_seasonal), so not to
+# the seasonal window; and with the seasonal pre-pass and chunked illumination
+# it aborts once faces x 17 x frames exceeds 1e8 (above 8,297 faces at 709
+# frames, so ico5 would abort).
 SPINUP: Dict[str, Dict[str, Any]] = {
     "global_body/Moon": {
         "equilibration_orbits": 32.0,
         "seed_seasonal": None,
         "status": "pending-decision",
         "evidence": (
-            "self-convergence on ico3, 1 h cadence, window 2026-04-05 + one solar day; "
-            "reference 64 orbits (64 vs 32: 0.023 K); 16 orbits is the smallest passing "
-            "value of 1, 2, 4, 8, 16 (0.088 K, bar 0.5 K, largest change at any face and "
-            "frame), 32 orbits gives 0.023 K; 32 is carried because the residual at the "
-            "poles depends on the start date"),
+            "self-convergence on ico3, 1 h cadence, one solar day at four start dates across "
+            "one eclipse year (2026-04-05 + k * 86.655 d, k = 0 to 3), seasonal seed off; worst "
+            "face and frame over the four dates: 16 orbits 0.235 K, 32 orbits 0.023 K, bar "
+            "0.5 K (reference 64 orbits; 64 vs 128: 0.0004 K); 32 is carried for its margin "
+            "at the poles; alternative pending: seed_seasonal auto with 16 orbits, 0.127 K"),
     },
     "global_body/Europa": {
         "equilibration_orbits": 64.0,
         "seed_seasonal": None,
         "status": "pending-decision",
         "evidence": (
-            "self-convergence on ico4, 53.25 min cadence, window 2025-01-01 + one solar day; "
+            "self-convergence on ico4, 53.25 min cadence, one solar day from one start date "
+            "(2025-01-01, near a Jupiter solstice); "
             "reference 256 orbits (256 vs 128: 0.0095 K); 64 orbits is the smallest passing "
             "value of 1, 2, 4, ... (0.178 K, bar 0.5 K, largest change at any face and "
             "frame; 32 orbits gives 0.529 K), set by faces poleward of 84.9 deg"),
@@ -95,31 +103,120 @@ SPINUP: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# One row per body. resolution: icosphere level offered by default, a run of
-# minutes on a laptop CPU and the size the spin-up length was tested at.
-# start_time: window start offered by default, the date the spin-up length was
-# tested at. albedo: thermophysical.incidence_angle_albedo, with the reason.
-# A body the engine implements without a row here (or in SPINUP) is not
-# offered, and test_presets fails until both rows are added.
-_BODY_ROWS: Dict[str, Dict[str, Any]] = {
+# Albedo law of each preset, thermophysical.incidence_angle_albedo: true is the
+# Hapke directional-hemispheric law on every body; false (the engine default)
+# is the Hayne et al. (2017) Eq. A8 law with the body's coefficients from the
+# engine table, which for a body without coefficients (Europa) is a constant
+# albedo. spinup_tested_with is the law the SPINUP length was tested with;
+# test_presets requires the two to agree, so changing a law means testing the
+# spin-up again. A law whose status is "pending-decision" is first-cut, like
+# SPINUP. The reason for either value of every body is in _ALBEDO_REASONS.
+ALBEDO_LAW: Dict[str, Dict[str, Any]] = {
+    "global_body/Moon": {"incidence_angle_albedo": True, "status": "pending-decision",
+                         "spinup_tested_with": True},
+    "global_body/Europa": {"incidence_angle_albedo": True, "status": "reviewed",
+                           "spinup_tested_with": True},
+    "global_body/Mercury": {"incidence_angle_albedo": False, "status": "reviewed",
+                            "spinup_tested_with": False},
+}
+
+
+def _coefficients(name: str) -> str:
+    """``"a = 0.06, b = 0.25"``: the Hayne law coefficients of a body in the engine table."""
+    a, b = body_capabilities.capability_for(name)["albedoCoef"]
+    return f"a = {a:g}, b = {b:g}"
+
+
+# Moon temperatures, Hapke minus Hayne: measured with the engine on ico3, one
+# solar day from 2026-04-05. Europa and Mercury figures are radiative
+# equilibrium estimates from the two albedo curves.
+_MOON_HAPKE_VS_HAYNE = (
+    "Measured with this engine (ico3, one solar day from 2026-04-05), Hapke gives a maximum "
+    "temperature 10.8 K warmer at 60 deg latitude and 38.7 K warmer near the poles (83 to 90 "
+    "deg) than Hayne.")
+_ALBEDO_REASONS: Dict[str, Dict[bool, str]] = {
     "Moon": {
-        "resolution": 3,
-        "start_time": "2026-04-05T00:00:00",
-        "albedo": (True, "Directional albedo, rising toward a grazing Sun: the law validated "
-                         "for the Moon. Without it, noon at 60 deg latitude runs about 14 K "
-                         "warm."),
+        True: ("Hapke directional-hemispheric albedo law, as in the Moon quickstart and the "
+               "Moon3D paper runs. The engine default (false) is the Hayne et al. (2017) Eq. A8 "
+               f"law fitted to Diviner data ({_coefficients('Moon')}). "
+               + _MOON_HAPKE_VS_HAYNE),
+        False: ("Engine default: the Hayne et al. (2017) Eq. A8 law fitted to Diviner data "
+                f"({_coefficients('Moon')}). The alternative (true) is the Hapke "
+                "directional-hemispheric law of the Moon quickstart and the Moon3D paper runs. "
+                + _MOON_HAPKE_VS_HAYNE),
     },
     "Europa": {
-        "resolution": 4,
-        "start_time": "2025-01-01T00:00:00",
-        "albedo": (True, "Directional albedo, as in the shipped Europa quickstart and the "
-                         "spin-up test of this preset."),
+        True: ("Hapke directional-hemispheric albedo law, as in the Europa quickstart and this "
+               "preset's spin-up test. The albedo rises from 0.50 at normal incidence to about "
+               "0.60 at 60 deg, about 7 K colder at 60 deg noon than the engine default (false), "
+               "which for Europa is a constant 0.5 because the engine has no Hayne et al. (2017) "
+               "coefficients for it. The Hapke parameters are not fitted to Europa data."),
+        False: ("Engine default: a constant albedo of 0.5, because the engine has no Hayne et "
+                "al. (2017) coefficients for Europa. The alternative (true), the Hapke law of "
+                "the Europa quickstart, is about 7 K colder at 60 deg noon and is not fitted to "
+                "Europa data."),
     },
     "Mercury": {
-        "resolution": 3,
-        "start_time": "2026-01-01T00:00:00",
-        "albedo": (False, "Constant albedo, as in the spin-up test of this preset."),
+        True: ("Hapke directional-hemispheric albedo law. Its effect against the engine default "
+               f"(the Hayne et al. (2017) Eq. A8 form with {_coefficients('Mercury')}) has not "
+               "been measured, and this preset's spin-up test used the default."),
+        False: ("Engine default: the Hayne et al. (2017) Eq. A8 form with the engine's Mercury "
+                f"coefficients {_coefficients('Mercury')} (albedo 0.07 at normal incidence, "
+                "0.117 at 60 deg and 0.23 at grazing; about 7 K colder at 60 deg than a constant "
+                "0.07), as in this preset's spin-up test. The coefficients have no stated "
+                "Mercury provenance."),
     },
+}
+_ALBEDO_PENDING = " Which law the {name} preset uses is pending decision."
+
+# One row per body. resolution: icosphere level offered by default and the
+# size the spin-up length was tested at. start_time: window start offered by
+# default, the date the spin-up length was tested at. A body the engine
+# implements without a row here (or in SPINUP and ALBEDO_LAW) is not offered,
+# and test_presets fails until every row is added.
+_BODY_ROWS: Dict[str, Dict[str, Any]] = {
+    "Moon": {"resolution": 3, "start_time": "2026-04-05T00:00:00"},
+    "Europa": {"resolution": 4, "start_time": "2025-01-01T00:00:00"},
+    "Mercury": {"resolution": 3, "start_time": "2026-01-01T00:00:00"},
+}
+
+# Latitude of the face centroids nearest the poles of the engine's icosphere,
+# by level [deg] (MeshUtils::createIcosphereMesh, reproduced in test_presets).
+# Each level halves the gap to the pole; _polar_face_latitude continues that
+# past the table.
+_POLAR_FACE_LAT_DEG = {1: 69.905, 2: 80.091, 3: 85.062, 4: 87.533, 5: 88.767, 6: 89.384,
+                       7: 89.692, 8: 89.846}
+
+# Output written per face and output frame [B], measured on the engine's
+# binary output (ico4 Europa). Used for the size warning above level 6,
+# with faces = 20 * 4^level (ptm.estimate is not used here).
+_BYTES_PER_FACE_FRAME = 31
+_SIZE_WARNING_ABOVE_LEVEL = 6
+
+# A body whose engine year is its orbit around its planet, not the Sun: the
+# engine sizes the ground column and the spin-up from that short period, so a
+# window of one orbit around the Sun is refused with this text.
+_SEASONAL_REFUSED = {
+    "Europa": (
+        "Europa's seasons follow Jupiter's 11.86-year orbit (subsolar latitude within about "
+        "3°, solar flux varying about 22%). The engine sizes the ground column from Europa's "
+        "3.55 d day (0.53 m, under half the 1.2 m seasonal skin depth) and spins up for about "
+        "227 days, so a one-Jupiter-year run would not represent the seasonal temperature "
+        "wave. Use a custom window if you need one."),
+}
+
+# Start-date warning for a body whose spin-up was tested at one start date
+# with seasons (Europa). The Moon was tested at four, Mercury has no seasons.
+_START_DATE_WARNING = {
+    "Europa": ("The spin-up length was tested at one start date (2025-01-01, near a Jupiter "
+               "solstice). At other Jupiter seasons the faces near the poles see a different "
+               "grazing Sun, so polar temperatures may not have settled."),
+}
+
+# Note on the output cadence of a body, added to the timesteps reason.
+_CADENCE_NOTE = {
+    "Europa": (" The 2.5 h Jupiter eclipse each orbit is sampled by about three frames; for "
+               "eclipse cooling use 1-minute steps (examples/quickstart_europa_eclipse.yaml)."),
 }
 
 _CHOICES = ("resolution", "start_time", "threads", "output_directory", "duration_days",
@@ -251,7 +348,8 @@ _GLOBAL = ModelType(
     summary=("A whole implemented body as an icosphere, with its built-in properties and "
              "SPICE ephemeris. No radiation between faces: a convex sphere has none."),
     bodies=tuple(b for b in IMPLEMENTED_BODIES
-                 if b in _BODY_ROWS and f"{GLOBAL_BODY}/{b}" in SPINUP),
+                 if b in _BODY_ROWS and f"{GLOBAL_BODY}/{b}" in SPINUP
+                 and f"{GLOBAL_BODY}/{b}" in ALBEDO_LAW),
     choices=_CHOICES,
 )
 
@@ -298,7 +396,10 @@ class Setup:
         default, so the config does not depend on it).
     issues : list of ptm.config.Issue
         :func:`ptm.config.validate` of ``config``, then the preset's own
-        warnings (a custom output step longer than the cadence offered).
+        warnings: a level above the one the spin-up was tested on, a level
+        above 6 (output size), a Europa start date other than the tested
+        one, an albedo law other than the tested one, and a custom output
+        step longer than the cadence offered.
     header : str
         Comment at the top of the written config.
     """
@@ -450,7 +551,7 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     PresetError
         For an unknown model type, body, place, window or choice, a value of
         the wrong type or range, or a window the body does not have (a
-        seasonal window on Mercury).
+        seasonal window on Mercury or Europa).
     """
     if model_type != GLOBAL_BODY:
         raise PresetError(f"Unknown model type {model_type!r}. Offered: {GLOBAL_BODY!r}.")
@@ -480,26 +581,34 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     else:
         put("simulation.start_time", defaults["start_time"],
             "Default window start: the date this preset's spin-up length was tested at.")
+    note = _CADENCE_NOTE.get(name, "")
     if window == "custom":
         days = float(given["duration_days"])
         put("simulation.duration_days", days, "Window length chosen.", "user")
         if "timesteps" in given:
             put("simulation.timesteps", given["timesteps"],
-                f"Output frames chosen; the cadence offered is {_cadence_text(name)}.", "user")
+                f"Output frames chosen; the cadence offered is {_cadence_text(name)}.{note}",
+                "user")
         else:
             put("simulation.timesteps", recommended_timesteps(name, days),
-                f"Output every {_cadence_text(name)}: {_CADENCE_WHY}")
+                f"Output every {_cadence_text(name)}: {_CADENCE_WHY}{note}")
     else:
         days, reason = _window_length(name, window)
         put("simulation.duration_days", days, reason)
         put("simulation.timesteps", recommended_timesteps(name, days),
-            f"Output every {_cadence_text(name)}: {_CADENCE_WHY}")
+            f"Output every {_cadence_text(name)}: {_CADENCE_WHY}{note}")
     level = given.get("resolution", defaults["resolution"])
-    put("mesh.resolution", level,
-        f"Icosphere level {level} ({20 * 4 ** level:,} faces)"
-        + ("." if "resolution" in given else ": the preset's default, a run of minutes on a "
-           "laptop CPU and the size its spin-up length was tested at."),
-        "user" if "resolution" in given else None)
+    if "resolution" in given:
+        level_why = "."
+    else:
+        level_why = ": the preset's default and the size its spin-up length was tested at"
+        # Measured in the spin-up test (8 threads, one solar day): 20 s Moon, 19 s Europa,
+        # 28 s Mercury. Other windows were not timed.
+        if window == "diurnal":
+            level_why += "; the spin-up test ran this window in under a minute on 8 CPU threads"
+        level_why += "."
+    put("mesh.resolution", level, f"Icosphere level {level} ({20 * 4 ** level:,} faces)"
+        + level_why, "user" if "resolution" in given else None)
     put("thermal.run_thermal_mesh", True,
         "Solve the heat equation on every face; without it the run computes illumination only.")
     put("thermal.use_gpu", False, "CPU run. A GPU run goes through GPU admission instead.")
@@ -510,13 +619,24 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     if spin["seed_seasonal"] is not None:
         put("thermal.seed_seasonal", spin["seed_seasonal"],
             _SPINUP_REASON.format(evidence=spin["evidence"]), "preset")
-    albedo_law, albedo_reason = _BODY_ROWS[name]["albedo"]
+    albedo = ALBEDO_LAW.get(f"{model_type}/{name}")
+    if albedo is None:
+        raise PresetError(f"No albedo law chosen for {model_type}/{name}, so there is no "
+                          f"preset for it.")
+    albedo_law = albedo["incidence_angle_albedo"]
+    albedo_reason = _ALBEDO_REASONS[name][albedo_law]
+    if albedo["status"] == "pending-decision":
+        albedo_reason += _ALBEDO_PENDING.format(name=name)
     put("thermophysical.incidence_angle_albedo", albedo_law, albedo_reason)
     put("radiation.enabled", False,
         "A convex sphere has no face that sees another, so no light or heat passes between "
         "faces.")
-    put("illumination.use_albedo_map", False,
-        f"Uniform albedo from the engine's table for {name}. An albedo map needs map files.")
+    map_reason = f"Uniform albedo from the engine's table for {_the(name)}. An albedo map needs " \
+                 f"map files."
+    if name == "Europa":
+        map_reason += (" Without it Europa has no leading/trailing albedo contrast, which "
+                       "comparisons with observations (ALMA, for example) depend on.")
+    put("illumination.use_albedo_map", False, map_reason)
     if "output_directory" in given:
         put("output.directory", given["output_directory"], "Output folder chosen.", "user")
 
@@ -537,8 +657,12 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     header = (f"PTM3D standard setup: {_GLOBAL.title.lower()} {name}, {window} window, "
               f"written by ptm.presets.\n"
               f"Spin-up length {spin['equilibration_orbits']:g} orbits, status: "
-              f"{spin['status']}.")
+              f"{spin['status']}.\n"
+              f"Albedo law: {'Hapke' if albedo_law else 'engine default'} "
+              f"(incidence_angle_albedo {str(albedo_law).lower()}), status: {albedo['status']}.")
     issues = config.validate(cfg)
+    issues += _preset_warnings(name, given, defaults, level, spin, albedo,
+                               cfg["simulation"]["timesteps"])
     step_h = cfg["simulation"]["duration_days"] * 24.0 / cfg["simulation"]["timesteps"]
     if step_h > cadence_hours(name) * (1 + 1e-12):
         frames = recommended_timesteps(name, cfg["simulation"]["duration_days"])
@@ -553,6 +677,70 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
 
 _CADENCE_WHY = ("a smooth sphere has no brief sunlit flashes behind horizons, so the "
                 "terrain cadence advisor does not apply.")
+
+
+def _preset_warnings(name: str, given: Mapping[str, Any], defaults: Mapping[str, Any],
+                     level: int, spin: Mapping[str, Any], albedo: Mapping[str, Any],
+                     frames: int) -> List[config.Issue]:
+    """Warnings where a setup leaves what its spin-up length was tested on.
+
+    A level above the tested one (faces closer to the poles), a level above
+    :data:`_SIZE_WARNING_ABOVE_LEVEL` (the output size), a start date other
+    than the one tested for a body with one tested date, and an albedo law
+    other than the one tested.
+    """
+    issues = []
+    orbits = spin["equilibration_orbits"]
+    tested = _BODY_ROWS[name]["resolution"]
+    lat0 = _polar_face_latitude(tested)
+    recheck = (f"Before using results poleward of {lat0:.0f}°, run again with "
+               f"thermal.equilibration_orbits = {2 * orbits:g} and check that polar "
+               f"temperatures change by less than 0.5 K.")
+    if "resolution" in given and level > tested:
+        issues.append(config.Issue(
+            "mesh.resolution", "warning",
+            f"The spin-up length ({orbits:g} orbits) was tested on icosphere level {tested}, "
+            f"whose faces nearest the poles are at {lat0:.1f}° latitude. At level {level} they "
+            f"reach {_polar_face_latitude(level):.1f}°, where the ground stays colder and "
+            f"settles more slowly, so polar temperatures may not have settled.",
+            recheck))
+    if level > _SIZE_WARNING_ABOVE_LEVEL:
+        faces = 20 * 4 ** level
+        gigabytes = faces * frames * _BYTES_PER_FACE_FRAME / 1e9
+        issues.append(config.Issue(
+            "mesh.resolution", "warning",
+            f"Icosphere level {level} has {faces:,} faces (20 x 4^{level}). At about "
+            f"{_BYTES_PER_FACE_FRAME} B per face per output frame (measured on the engine's "
+            f"binary output), the {frames:,} frames of this window write about "
+            f"{gigabytes:,.1f} GB.",
+            f"Check the free disk space before running, or choose level "
+            f"{_SIZE_WARNING_ABOVE_LEVEL} or lower."))
+    start = given.get("start_time", defaults["start_time"])
+    if name in _START_DATE_WARNING and start != defaults["start_time"]:
+        issues.append(config.Issue("simulation.start_time", "warning",
+                                   _START_DATE_WARNING[name], recheck))
+    law = albedo["incidence_angle_albedo"]
+    if law is not albedo["spinup_tested_with"]:
+        issues.append(config.Issue(
+            "thermophysical.incidence_angle_albedo", "warning",
+            f"The spin-up length was tested with incidence_angle_albedo "
+            f"{str(albedo['spinup_tested_with']).lower()}, not {str(law).lower()}; the other "
+            f"law changes surface temperatures and can change how long they take to settle.",
+            "Test the spin-up length again with this law before using the preset."))
+    return issues
+
+
+def _polar_face_latitude(level: int) -> float:
+    """Latitude of the faces nearest the poles of the engine's icosphere at a level [deg]."""
+    top = max(_POLAR_FACE_LAT_DEG)
+    if level <= top:
+        return _POLAR_FACE_LAT_DEG[level]
+    return 90.0 - (90.0 - _POLAR_FACE_LAT_DEG[top]) * 0.5 ** (level - top)
+
+
+def _the(name: str) -> str:
+    """A body name as it reads in a sentence: ``"the Moon"``, ``"Europa"``."""
+    return "the Moon" if name == "Moon" else name
 
 
 def _cadence_text(name: str) -> str:
@@ -572,24 +760,27 @@ def _window_length(name: str, kind: str) -> Tuple[float, str]:
     """
     day = body_capabilities.solar_day_days(name)
     if kind == "diurnal":
-        return day, f"One solar day of {name} ({day:g} d), from the engine's body table."
+        return day, (f"One solar day of {_the(name)} (the engine's {day:g} d day, from its "
+                     f"body table).")
     if name == "Moon":
         return MOON_ECLIPSE_YEAR_DAYS, (
             f"One eclipse year ({MOON_ECLIPSE_YEAR_DAYS:g} d): the Moon's equator is tilted "
             f"1.5 deg to the ecliptic about the line of nodes of its orbit, which regresses, so "
             f"the Sun's latitude on the Moon repeats each time the Sun returns to the same node, "
-            f"not each calendar year.")
+            f"not each calendar year. The solar distance cycles over 365.26 d, so the window "
+            f"covers 95% of it.")
     year = body_capabilities.heliocentric_period_days(name)
     if year <= day:
         raise PresetError(
             f"{name} has no seasonal window: its year ({year:g} d) is shorter than its solar "
             f"day ({day:g} d), so one solar day already spans the whole range of solar distance "
             f"(and the Sun stays near its equator). Use the diurnal window.")
-    reason = f"One orbit of {name} around the Sun ({year:g} d, {year / day:,.0f} solar days)."
     if body_capabilities.capability_for(name)["year_days"] != year:
-        reason += (f" Its seasons follow that orbit, not its {day:g} d orbit around its planet; "
-                   f"a long run.")
-    return year, reason
+        raise PresetError(_SEASONAL_REFUSED.get(name, (
+            f"{name}'s seasons follow its planet's {year:g} d orbit, but the engine sizes the "
+            f"ground column and the spin-up from its {day:g} d day, so a one-year run would not "
+            f"represent the seasonal temperature wave. Use a custom window if you need one.")))
+    return year, f"One orbit of {name} around the Sun ({year:g} d, {year / day:,.0f} solar days)."
 
 
 def _body_name(body: Any) -> str:
