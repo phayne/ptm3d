@@ -39,6 +39,11 @@ What is checked:
     ``Run.stat`` reads at 1 Gyr, class counts and areas, and a legacy
     product, a product for another age, a stale file and a run without
     ice products each refused or reported absent with the reason.
+11. completion: each run's completion record (complete, none, NOT
+    complete, an interrupted write) is listed, a run whose marker records a
+    failure is listed with that state, the record carries the state and the
+    checks for older runs, no warning leaves the library, and the page
+    states each in one place.
 
 Run directly (no pytest needed)::
 
@@ -350,9 +355,15 @@ def test_scrub_paths_and_labels(tmp):
                  "indirect_solar", "indirect_ir"):
         assert field_notes(name), f"no note for {name}"
     assert "primary body" in field_notes("primary_ir") and "50 K" in field_notes("temperature")
-    # The engine fills below 0 and above 10000 K; an exact 0 K is written as 0.
-    assert "below 0 K or above 10000 K" in field_notes("temperature"), field_notes("temperature")
-    assert "exact 0 K is kept" in field_notes("temperature"), field_notes("temperature")
+    # Older engines filled frames outside (0, 10000) K, 0 K included, and wrote 200 K
+    # for a failed CPU column; their statistics took what the solve left
+    note = field_notes("temperature")
+    assert "at or below 0 K, or at or above 10000 K" in note, note
+    assert "200 K at every step for a failed CPU column" in note, note
+    assert ("0 K where a GPU batch failed or a streamed step was missing, 50 K where a "
+            "CPU facet failed or an in-memory step was missing, 200 K for a failed CPU "
+            "column, and a NaN or infinite mean") in note, note
+    assert "built from the main branch since the completion record was added" in note, note
 
 
 def test_vendored_files_match_vendor_record(tmp):
@@ -422,7 +433,7 @@ def test_record_frames_summary(tmp):
 
         rec = client.json(f"/api/run/{ids['stride']}/record")
         summary = rec["frames_summary"]
-        assert summary["incomplete"] and not rec["complete"]
+        assert summary["incomplete"] and not rec["frames_complete"]
         # Complete fields first, then one line per field with some frames.
         assert summary["lines"][0] == "temperature: all 501 steps", summary["lines"]
         assert sorted(summary["lines"][1:]) == [
@@ -448,7 +459,7 @@ def test_record_frames_summary(tmp):
         assert summary["missing"] == [], "fields with no frame need no list of missing steps"
 
         rec = client.json(f"/api/run/{ids['complete']}/record")
-        assert rec["complete"] and rec["frames_summary"] == {"incomplete": False, "lines": [], "missing": []}
+        assert rec["frames_complete"] and rec["frames_summary"] == {"incomplete": False, "lines": [], "missing": []}
 
         # The page shows the lines, the missing steps behind a toggle a keyboard reaches.
         status, _, script = client.get("/static/js/viewer.js", token=False)
@@ -568,6 +579,7 @@ def test_library_listing_and_no_paths(tmp):
         assert fields["temperature"]["units_display"] == "K"
         assert fields["direct_solar"]["units_display"] == "W m\u207b\u00b2"
         assert "50 K" in fields["temperature"]["note"]
+        assert "Older engines wrote 50 K" in fields["temperature"]["note"]
         assert fields["direct_solar"]["written"] == 3 and fields["direct_solar"]["steps"] == [0, 2, 4]
         assert fields["direct_solar"]["flux"] == "incident"
         chunked = by_name["chunked_run"]
@@ -592,6 +604,75 @@ def test_library_listing_and_no_paths(tmp):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_completion_record_is_listed_and_stated_once(tmp):
+    import warnings
+    from ptm.completion import CompletionWarning
+    root = tmp / "library"
+    globe = icosphere(RADIUS_M, levels=1)
+    n = len(globe[1])
+    for name in ("done", "failed", "old", "filled", "writing"):
+        make_run(root / name, *globe, fields=("direct_solar",))
+        for step in range(5):
+            values = (150.0 + np.arange(n) + step).astype(np.float32)
+            if name == "filled":
+                values[:] = 50.0
+            write_frame(root / name / "temperature" / f"temperature_{step:06d}.bin", values)
+    marker = "status=complete\nexit_code={}\nengine=abc1234\n"
+    (root / "done" / "run_complete.txt").write_text(marker.format(0))
+    (root / "failed" / "run_complete.txt").write_text(marker.format(1))
+    (root / "writing" / "temperature" / "temperature_000005.bin.partial").write_bytes(b"x")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        library = Library(root)
+        listed = {e.name: library.summary(e) for e in library.entries()}
+        records = {name: library.record(listed[name]["id"]) for name in listed}
+        for name in listed:          # a frame read after the record warns nothing either
+            library.run(listed[name]["id"]).frame("temperature", 0)
+    leaked = [str(w.message) for w in caught if issubclass(w.category, CompletionWarning)]
+    assert leaked == [], leaked
+
+    assert {k: v["status"] for k, v in listed.items()} == dict.fromkeys(listed, "run")
+    labels = {k: v["completion"]["label"] for k, v in listed.items()}
+    assert labels == {"done": "complete", "failed": "NOT complete", "old": "no record",
+                      "filled": "no record", "writing": "interrupted write"}, labels
+    assert listed["done"]["completion"]["complete"] is True
+    assert not any(listed[k]["completion"]["complete"] for k in listed if k != "done")
+    assert "exit_code=1" in listed["failed"]["completion"]["text"]
+    assert listed["old"]["completion"]["text"] == (
+        "no completion record (the run predates it or did not finish)")
+
+    assert records["done"]["completion"]["state"] == "complete"
+    assert records["done"]["legacy"]["ran"] is False
+    assert records["old"]["legacy"]["ran"] and records["old"]["legacy"]["findings"] == 0
+    assert "(0 K, 50 K, 200 K, a uniform field)" in records["old"]["legacy"]["text"]
+    filled = records["filled"]["legacy"]
+    assert filled["findings"] >= 2 and "exactly 50 K" in filled["text"], filled
+    assert "heuristics" in filled["text"]
+    assert records["failed"]["completion"]["state"] == "not complete"
+    assert any(line.strip().startswith("completion: NOT complete")
+               for line in records["failed"]["lines"]), records["failed"]["lines"]
+    assert "frames_complete" in records["done"] and "complete" not in records["done"]
+    for rec in records.values():
+        assert str(tmp) not in json.dumps(rec) and os.path.realpath(str(tmp)) not in json.dumps(rec)
+
+    # The page states the completion and the checks in one place: the run record line
+    viewer = (STATIC_DIR / "js" / "viewer.js").read_text()
+    others = "".join((STATIC_DIR / "js" / f).read_text() for f in os.listdir(STATIC_DIR / "js")
+                     if f.endswith(".js") and f != "viewer.js")
+    assert viewer.count("rec.completion.text") == 1 and viewer.count("rec.legacy.text") == 1
+    start_at = viewer.index("async _loadRecord()")
+    body = viewer[start_at:viewer.index("\n  }\n", start_at)]
+    assert "rec.completion.text" in body and "rec.legacy.text" in body
+    # No other page reads the record's checks (the Ice tab's legacy flux product is another thing)
+    assert not re.search(r"\.legacy\b", others) and "completion.text" in others   # only the table's tooltip
+    assert others.count("completion.text") == 1
+    # The record's frames key is frames_complete; no page reads a record's old key
+    for name in os.listdir(STATIC_DIR / "js"):
+        text = (STATIC_DIR / "js" / name).read_text()
+        assert not re.search(r"\b(rec|ra|rb|record)\.complete\b", text), name
 
 
 def test_binary_endpoints_are_exact(tmp):
@@ -1564,6 +1645,7 @@ TESTS = [
     test_start_does_no_name_lookup,
     test_access_checks,
     test_library_listing_and_no_paths,
+    test_completion_record_is_listed_and_stated_once,
     test_binary_endpoints_are_exact,
     test_root_that_is_a_run,
     test_refused_root_still_lists_runs_below,

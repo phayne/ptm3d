@@ -70,13 +70,15 @@ export class CompareViewer extends RunViewer {
     if (this.closed) return;
     const line = (tag, r) => {
       const missing = r.frames.filter(f => f.found !== f.expected);
-      return `${tag}: ${missing.length ? `INCOMPLETE (${missing.map(f => `${f.field} ${f.found}/${f.expected}`).join(', ')})` : 'frames complete'}; `
+      return `${tag}: completion ${r.completion.label}; `
+        + `${missing.length ? `INCOMPLETE (${missing.map(f => `${f.field} ${f.found}/${f.expected}`).join(', ')})` : 'frames complete'}; `
         + `engine ${r.engine}; view factors ${r.view_factors}.`;
     };
     const notes = [];
     if (ra.engine !== rb.engine) notes.push('The two runs record different engines.');
     if (ra.view_factors !== rb.view_factors) notes.push('The two runs record different view-factor routes.');
-    if (!ra.complete || !rb.complete) notes.push('A run is incomplete: steps without frames cannot be compared.');
+    if (!ra.frames_complete || !rb.frames_complete) notes.push('A run is incomplete: steps without frames cannot be compared.');
+    if (!ra.completion.complete || !rb.completion.complete) notes.push('A run is not recorded as complete (see its run record).');
     els.facts.textContent = `${base} ${line('A', ra)} ${line('B', rb)}${notes.length ? ' ' + notes.join(' ') : ''}`;
     els.facts.classList.toggle('warn', notes.length > 0);
   }
