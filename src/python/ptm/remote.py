@@ -20,6 +20,18 @@ on arrival. Run output is never moved.
 
 Only ``ssh`` is needed here and only ``ptm`` (with :mod:`ptm.jobs`) on the
 host; nothing is installed there.
+
+The hosts a user watches are listed in the user settings file
+(``~/.ptm3d/settings.yaml``) and read with :func:`load_hosts`::
+
+    remote_hosts:
+      - name: lab                    # label shown on pages and in messages
+        ssh_target: me@lab.example.org
+        repo_or_install: ~/src/ptm3d
+        roots: [~/runs]              # folders whose subfolders hold jobs
+        python: python3              # optional
+        connect_timeout_s: 10        # optional [s]
+        ssh_options: []              # optional, e.g. [-p, "2222"]
 """
 
 from __future__ import annotations
@@ -32,12 +44,13 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import _remote_agent as agent
 from . import jobs
 
-__all__ = ["Host", "RemoteError", "RemoteJob", "RemoteRefused", "push", "submit"]
+__all__ = ["Host", "HostEntry", "RemoteError", "RemoteJob", "RemoteRefused", "load_hosts",
+           "push", "submit"]
 
 #: Seconds allowed for ssh to connect (``ConnectTimeout``).
 CONNECT_TIMEOUT_S = 10
@@ -555,3 +568,123 @@ def push(host: Host, local: Union[str, Path], remote: str, overwrite: bool = Fal
                           f"{done['partial_bytes']} of {size} bytes. Push again to resume.")
     return {"status": "copied", "path": remote, "size_bytes": size, "sha256": digest,
             "sent_bytes": size - offset, "seconds": seconds}
+
+
+# --- hosts from the user settings --------------------------------------------------
+
+#: Key of the host list in the user settings file.
+SETTINGS_KEY = "remote_hosts"
+
+_HOST_KEYS = {"name", "ssh_target", "repo_or_install", "roots", "python", "engine",
+              "connect_timeout_s", "ssh_options"}
+
+
+@dataclasses.dataclass(frozen=True)
+class HostEntry:
+    """A host from the user settings with the folders whose jobs are listed.
+
+    Attributes
+    ----------
+    host : Host
+    roots : tuple of str
+        Folders on the host; :meth:`Host.list_jobs` lists the jobs directly
+        under each.
+    """
+
+    host: Host
+    roots: Tuple[str, ...]
+
+
+def _host_entry(raw: Any, where: str) -> HostEntry:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be a mapping of host settings, and it is {raw!r}")
+    unknown = sorted(str(k) for k in set(raw) - _HOST_KEYS)
+    if unknown:
+        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)}. The keys are "
+                         f"{', '.join(sorted(_HOST_KEYS))}.")
+    for key in ("name", "ssh_target", "repo_or_install"):
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            raise ValueError(f"{where}: {key} must be a nonempty string, and it is "
+                             f"{raw.get(key)!r}")
+    roots = raw.get("roots")
+    if isinstance(roots, str):
+        roots = [roots]
+    if not isinstance(roots, list) or not roots \
+            or not all(isinstance(r, str) and r.strip() for r in roots):
+        raise ValueError(f"{where}: roots must be a folder or a list of folders on the host, "
+                         f"and it is {raw.get('roots')!r}")
+    fields: Dict[str, Any] = {k: raw[k] for k in ("name", "ssh_target", "repo_or_install")}
+    for key in ("python", "engine"):
+        if key in raw:
+            if not isinstance(raw[key], str) or not raw[key].strip():
+                raise ValueError(f"{where}: {key} must be a nonempty string, and it is "
+                                 f"{raw[key]!r}")
+            fields[key] = raw[key]
+    if "connect_timeout_s" in raw:
+        value = raw["connect_timeout_s"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{where}: connect_timeout_s must be a whole number of seconds "
+                             f">= 1, and it is {value!r}")
+        fields["connect_timeout_s"] = value
+    if "ssh_options" in raw:
+        value = raw["ssh_options"]
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ValueError(f"{where}: ssh_options must be a list of strings, and it is "
+                             f"{value!r}")
+        fields["ssh_options"] = tuple(value)
+    return HostEntry(Host(**fields), tuple(roots))
+
+
+def load_hosts(settings_path: Optional[Union[str, Path]] = None
+               ) -> Tuple[List[HostEntry], List[str]]:
+    """The hosts listed under ``remote_hosts`` in the user settings file.
+
+    Nothing is connected to. An entry that cannot be used is left out and
+    named in the problems, so one mistake does not hide the other hosts.
+
+    Parameters
+    ----------
+    settings_path : str or pathlib.Path, optional
+        Settings file. Default ``~/.ptm3d/settings.yaml``. No file, or no
+        ``remote_hosts`` key, means no host.
+
+    Returns
+    -------
+    list of HostEntry
+    list of str
+        Problems found, one line each.
+    """
+    from .gpu_admission import DEFAULT_SETTINGS
+    path = Path(settings_path or DEFAULT_SETTINGS).expanduser()
+    if not path.exists():
+        return [], []
+    try:
+        import yaml
+        raw = yaml.safe_load(path.read_text())
+    except Exception as exc:                                           # noqa: BLE001
+        return [], [f"the settings file {path} was not read ({type(exc).__name__}: {exc}), "
+                    f"so no remote host is listed"]
+    if raw is not None and not isinstance(raw, dict):
+        return [], [f"the settings file {path} holds no mapping, so no remote host is listed"]
+    listed = (raw or {}).get(SETTINGS_KEY)
+    if listed is None:
+        return [], []
+    if not isinstance(listed, list):
+        return [], [f"{path}: {SETTINGS_KEY} must be a list of hosts, and it is {listed!r}"]
+    entries: List[HostEntry] = []
+    problems: List[str] = []
+    names: set = set()
+    for i, item in enumerate(listed):
+        where = f"{path}: {SETTINGS_KEY}[{i}]"
+        try:
+            entry = _host_entry(item, where)
+        except ValueError as exc:
+            problems.append(f"{str(exc).rstrip('.')}. This host is not listed.")
+            continue
+        if entry.host.name in names:
+            problems.append(f"{where}: the name {entry.host.name!r} is used twice. This host "
+                            f"is not listed.")
+            continue
+        names.add(entry.host.name)
+        entries.append(entry)
+    return entries, problems

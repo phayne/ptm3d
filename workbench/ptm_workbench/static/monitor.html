@@ -21,6 +21,7 @@
 
 <main class="page monitor">
   <p id="facts" class="facts muted"></p>
+  <p id="gpu-policy" class="facts" data-state=""></p>
 
   <section aria-labelledby="alerts-title">
     <h2 id="alerts-title">Alerts</h2>
@@ -43,6 +44,13 @@
       <tbody id="jobs-body"></tbody>
     </table>
     <p id="jobs-none" class="muted" hidden>No job (job/job.json) under the root folder outside a campaign.</p>
+  </section>
+
+  <section aria-labelledby="remote-title">
+    <h2 id="remote-title">Jobs on other hosts</h2>
+    <p class="muted small">Read only, over ssh in the background, from the hosts under remote_hosts in the user settings file. A host that does not answer is shown with its error; the page does not wait for it.</p>
+    <div id="remote"></div>
+    <p id="remote-none" class="muted" hidden>No remote host is listed (remote_hosts in ~/.ptm3d/settings.yaml), or the monitor was started with --no-remote.</p>
   </section>
 </main>
 

@@ -27,7 +27,16 @@ What is checked:
    or for a job no stop can change; any other POST is refused;
 7. Server-Sent Events: snapshots arrive in order and follow the files;
 8. a DONE cell links to its run in the run library; no absolute path is
-   sent except in the command the user asks for.
+   sent except in the command the user asks for;
+9. the GPU status of this machine is that of
+   :func:`ptm.gpu_admission.machine_policy_status` (no policy, active,
+   invalid, required by the settings), with an alert when GPU jobs are
+   refused, and a ``remote_hosts`` settings entry does not make GPU jobs
+   refused;
+10. jobs on other hosts are listed read only through a fake ssh, with
+    BatchMode and ConnectTimeout; an unreachable host and a host that does
+    not answer within the time limit are each shown with their error, and
+    the page never waits for a host.
 
 Run directly (no pytest needed)::
 
@@ -61,9 +70,10 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 
 import numpy as np                                              # noqa: E402
 
-from ptm import campaign, jobs                                  # noqa: E402
+from ptm import campaign, gpu_admission, jobs, remote          # noqa: E402
 from ptm_workbench.library import Library, scrub_paths          # noqa: E402
 from ptm_workbench.monitor import state as mstate               # noqa: E402
+from ptm_workbench.monitor.remote_view import RemoteWatch       # noqa: E402
 from ptm_workbench.monitor.server import MAX_STREAMS, MonitorServer  # noqa: E402
 from ptm_workbench.server import STATIC_DIR, TOKEN_HEADER       # noqa: E402
 
@@ -293,10 +303,14 @@ def refresh(root: Path) -> None:
 # --- the server -------------------------------------------------------------------
 
 def start(root: Path, allow_stop: bool = False, floor=None, interval_s: float = 0.2,
-          notes=None) -> MonitorServer:
+          notes=None, remote_watch=None, settings=None) -> MonitorServer:
     library = Library(root, depth=4)
+    # The user's own policy and settings are not read by the tests
     monitor = mstate.Monitor(root, depth=4, floor=floor, library=library,
-                             allow_stop=allow_stop, notes=notes)
+                             allow_stop=allow_stop, notes=notes,
+                             policy=root.parent / "no_policy.yaml",
+                             settings=settings or root.parent / "no_settings.yaml",
+                             remote=remote_watch)
     server = MonitorServer(library, monitor, port=0, interval_s=interval_s)
     server.log_failures = False
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -853,6 +867,231 @@ def test_page_files(tmp):
     # Server data is set as text only
     assert "innerHTML" not in script and "insertAdjacentHTML" not in script
     assert "new EventSource" not in script
+
+
+# --- this machine's GPU status --------------------------------------------------------
+
+def test_machine_policy_status_is_shown(tmp):
+    root = make_fixture(tmp)
+    policy, settings = tmp / "policy.yaml", tmp / "settings.yaml"
+
+    def shown():
+        snap = mstate.Monitor(root, policy=policy, settings=settings).snapshot()
+        truth = gpu_admission.machine_policy_status(policy, settings)
+        mp = snap["machine_policy"]
+        assert mp["state"] == truth["state"] and mp["gpu_jobs"] == truth["gpu_jobs"], (mp, truth)
+        assert mp["text"] == scrub_paths(truth["text"], root.resolve())
+        alerts = [a for a in snap["alerts"] if a["kind"] == "GPU jobs refused"]
+        return mp, alerts, json.dumps(snap)
+
+    # No policy, no settings: the words of ptm.jobs, GPU jobs allowed, no alert
+    mp, alerts, _ = shown()
+    assert (mp["state"], mp["gpu_jobs"], mp["text"]) == ("none", "allowed",
+                                                         gpu_admission.NO_POLICY)
+    assert mp["require_machine_policy"] is False and not alerts
+    # The settings require a policy: refused, with an alert
+    settings.write_text("require_machine_policy: true\n")
+    mp, alerts, _ = shown()
+    assert mp["gpu_jobs"] == "refused" and mp["require_machine_policy"] is True
+    assert len(alerts) == 1 and alerts[0]["severity"] == "serious"
+    # A valid policy: active, and its path is not sent
+    policy.write_text("gpu:\n  max_concurrent: 1\nmonitor:\n  disk_floor_gib: 5\n")
+    mp, alerts, text = shown()
+    assert mp["state"] == "active" and mp["gpu_jobs"] == "allowed" and not alerts
+    assert str(tmp.resolve()) not in text and str(tmp) not in text
+    # A policy with an unknown key is invalid and refuses
+    policy.write_text("gpu:\n  stopc: 85\n")
+    mp, alerts, _ = shown()
+    assert mp["state"] == "invalid" and mp["gpu_jobs"] == "refused" and alerts
+    assert "stopc" in alerts[0]["text"]
+    # Hosts in the settings do not make GPU jobs refused
+    policy.unlink()
+    settings.write_text("remote_hosts:\n  - name: lab\n    ssh_target: lab\n"
+                        "    repo_or_install: /opt/ptm\n    roots: [/data]\n")
+    mp, alerts, _ = shown()
+    assert (mp["state"], mp["gpu_jobs"]) == ("none", "allowed") and not alerts, mp
+    # The shipped example policy is active, and its monitor block gives the disk floor
+    example = REPO_ROOT / "docs" / "machine_policy.example.yaml"
+    assert gpu_admission.machine_policy_status(example, settings)["state"] == "active"
+    floor, problems = mstate.disk_floor(None, example)
+    assert floor.bytes == 50 * 2**30 and not problems, (floor, problems)
+
+
+# --- jobs on other hosts ----------------------------------------------------------------
+
+FAKE_SSH = r"""
+import json, os, sys, time
+args = sys.argv[1:]
+with open(os.environ["MONITOR_SSH_LOG"], "a") as h:
+    h.write(json.dumps(args) + "\n")
+while args and args[0].startswith("-"):
+    args = args[2:] if args[0] in ("-o", "-p", "-i", "-l", "-F", "-J") else args[1:]
+target, command = args[0], " ".join(args[1:])
+if target.startswith("unreachable"):
+    sys.stderr.write("ssh: connect to host %s port 22: Connection refused\n" % target)
+    sys.exit(255)
+if target.startswith("stall"):
+    time.sleep(60)
+os.execv("/bin/sh", ["/bin/sh", "-c", command])
+"""
+
+
+def remote_world(tmp, now):
+    """Fake ssh, and a 'host' (this machine) with jobs of three states under one root."""
+    ssh = tmp / "fake_ssh"
+    ssh.write_text(f"#!{sys.executable}\n" + FAKE_SSH)
+    ssh.chmod(0o755)
+    os.environ["MONITOR_SSH_LOG"] = str(tmp / "ssh.log")
+    there = tmp / "host_runs"
+    for name, kind in (("r_running", "running"), ("r_failed", "failed_check"),
+                       ("r_done", "done")):
+        if kind == "done":
+            make_run(there / name)
+        write_job(there / name, kind, now)
+    (there / "not_a_job").mkdir()
+    return ssh, there
+
+
+def host_entry(ssh, target, roots, name=None, timeout=10):
+    return remote.HostEntry(remote.Host(name=name or target, ssh_target=target,
+                                        repo_or_install=str(REPO_ROOT / "src" / "python"),
+                                        python=sys.executable, ssh=(str(ssh),),
+                                        connect_timeout_s=timeout), tuple(roots))
+
+
+def wait_for(predicate, timeout=30.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError("timed out")
+
+
+def test_remote_hosts_listed_read_only(tmp):
+    now = time.time()
+    root = make_fixture(tmp)
+    ssh, there = remote_world(tmp, now)
+    before = tree_state(there)
+    entries = [host_entry(ssh, "hostA", [str(there)], name="lab-a"),
+               host_entry(ssh, "unreachable-b", ["/data/runs"], name="lab-b"),
+               host_entry(ssh, "stall-c", ["/data/runs"], name="lab-c")]
+    watch = RemoteWatch(entries, every_s=600.0, timeout_s=2.0)
+    server = start(root, remote_watch=watch)
+    try:
+        # Before any reading, each host is shown as not read, and the page does not wait
+        snap = snap_of(server)
+        assert [h["name"] for h in snap["remote"]] == ["lab-a", "lab-b", "lab-c"]
+        assert all(h["state"] == "not read" and h["jobs"] == [] for h in snap["remote"])
+        watch.start()
+        # While the stalled host is being read, a snapshot comes at once
+        wait_for(lambda: next(h for h in watch.view() if h["name"] == "lab-c")["state"]
+                 == "reading")
+        t0 = time.time()
+        server.invalidate()
+        snap = snap_of(server)
+        assert time.time() - t0 < 1.0, "the page waited for a host"
+        hosts = {h["name"]: h for h in snap["remote"]}
+        assert hosts["lab-c"]["state"] == "reading"
+        # Each host's own outcome
+        wait_for(lambda: all(h["state"] in ("read", "error") for h in watch.view()), 30)
+        server.invalidate()
+        snap = snap_of(server)
+        hosts = {h["name"]: h for h in snap["remote"]}
+        a, b, c = hosts["lab-a"], hosts["lab-b"], hosts["lab-c"]
+        assert a["state"] == "read" and a["error"] is None, a
+        listed = {j["name"]: j for j in a["jobs"]}
+        assert set(listed) == {"r_running", "r_failed", "r_done"}, sorted(listed)
+        for name in listed:
+            truth = jobs.Job(there / name).status()
+            assert listed[name]["state"] == truth.state, (name, listed[name], truth)
+        assert listed["r_failed"]["failed_check"] == "frames"
+        assert b["state"] == "error" and "ssh could not connect" in b["error"] \
+            and "Connection refused" in b["error"] and b["jobs"] == [], b
+        assert c["state"] == "error" and "did not finish within 2 s" in c["error"], c
+        assert c["took_s"] is None and c["read_age_s"] is None
+        # Alerts: each host not read, and the failed remote job
+        kinds = {(a_["kind"], a_["where"]) for a_ in snap["alerts"]}
+        assert ("host not read", "host lab-b") in kinds and ("host not read", "host lab-c") \
+            in kinds, kinds
+        assert ("failed check", "host lab-a / r_failed") in kinds, kinds
+        # No absolute path of the host is sent
+        assert str(there) not in json.dumps(snap)
+        # ssh ran in batch mode with a connection time limit
+        calls = [json.loads(line) for line in (tmp / "ssh.log").read_text().splitlines()]
+        assert calls and all("BatchMode=yes" in c_ and "ConnectTimeout=10" in c_
+                             for c_ in calls), calls
+        # Read only: no stop or command is offered, and nothing on the host changed
+        assert "can_stop" not in json.dumps(snap["remote"])
+        assert tree_state(there) == before, "listing changed a file on the host"
+    finally:
+        watch.close()
+        stop_server(server)
+
+
+def test_remote_host_keeps_its_last_good_reading(tmp):
+    now = time.time()
+    root = make_fixture(tmp)
+    ssh, there = remote_world(tmp, now)
+    entry = host_entry(ssh, "hostA", [str(there)], name="lab-a")
+    watch = RemoteWatch([entry], every_s=600.0, timeout_s=10.0)
+    reader = watch.readers[0]
+    reader._read_once()                                                # noqa: SLF001
+    assert watch.view()[0]["state"] == "read" and len(watch.view()[0]["jobs"]) == 3
+    # The host goes away: the error is shown, and the last jobs are kept with their age
+    object.__setattr__(reader.entry.host, "ssh_target", "unreachable-a")
+    reader._read_once()                                                # noqa: SLF001
+    view = watch.view()[0]
+    assert view["state"] == "error" and "ssh could not connect" in view["error"]
+    assert len(view["jobs"]) == 3 and view["read_age_s"] is not None
+    snap = mstate.Monitor(root, policy=tmp / "p.yaml", settings=tmp / "s.yaml",
+                          remote=watch).snapshot()
+    assert any(a["kind"] == "host not read" for a in snap["alerts"])
+    try:
+        RemoteWatch([entry], every_s=0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("every_s = 0 was accepted")
+
+
+def test_remote_hosts_from_settings(tmp):
+    settings = tmp / "settings.yaml"
+    assert remote.load_hosts(settings) == ([], [])
+    settings.write_text("require_machine_policy: false\n")
+    assert remote.load_hosts(settings) == ([], [])
+    settings.write_text(
+        "remote_hosts:\n"
+        "  - {name: a, ssh_target: me@a, repo_or_install: ~/ptm, roots: ~/runs}\n"
+        "  - {name: b, ssh_target: b, repo_or_install: /opt/ptm, roots: [/r1, /r2],\n"
+        "     python: /usr/bin/python3, connect_timeout_s: 5, ssh_options: [-p, '2222']}\n"
+        "  - {name: c, ssh_target: c, repo_or_install: /opt/ptm, root: /r}\n"
+        "  - {name: a, ssh_target: a2, repo_or_install: /opt/ptm, roots: [/r]}\n"
+        "  - {name: d, ssh_target: d, repo_or_install: /opt/ptm, roots: []}\n"
+        "  - {name: e, ssh_target: e, repo_or_install: /opt/ptm, roots: [/r],\n"
+        "     connect_timeout_s: 0}\n"
+        "  - just a string\n")
+    entries, problems = remote.load_hosts(settings)
+    assert [e.host.name for e in entries] == ["a", "b"]
+    assert entries[0].roots == ("~/runs",) and entries[1].roots == ("/r1", "/r2")
+    b = entries[1].host
+    assert (b.python, b.connect_timeout_s, tuple(b.ssh_options)) == \
+        ("/usr/bin/python3", 5, ("-p", "2222"))
+    assert len(problems) == 5, problems
+    for fragment in ("unknown key(s) root", "used twice", "roots must be",
+                     "connect_timeout_s must be", "must be a mapping"):
+        assert any(fragment in p for p in problems), (fragment, problems)
+    settings.write_text("remote_hosts: lab\n")
+    entries, problems = remote.load_hosts(settings)
+    assert not entries and "must be a list" in problems[0]
+    settings.write_text("remote_hosts: [unclosed\n")
+    entries, problems = remote.load_hosts(settings)
+    assert not entries and "was not read" in problems[0]
+    # The GPU settings reader accepts the key
+    settings.write_text("remote_hosts: []\n")
+    assert gpu_admission.load_settings(settings).found
+
 
 
 def main() -> int:

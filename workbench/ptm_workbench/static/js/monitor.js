@@ -412,6 +412,67 @@ function renderJobs(snap) {
   $('jobs-none').hidden = snap.jobs.length > 0;
 }
 
+function renderPolicy(snap) {
+  const p = snap.machine_policy;
+  const box = $('gpu-policy');
+  box.dataset.state = p.state;
+  const required = p.require_machine_policy ? ' The user settings require a machine policy.' : '';
+  box.textContent = `GPU jobs on this machine: ${p.gpu_jobs} (${p.text}).${required}`;
+  box.classList.toggle('warn', p.gpu_jobs !== 'allowed' || p.state === 'invalid');
+}
+
+function hostStatus(host) {
+  const read = host.read_age_s === null ? ''
+    : `Last read ${age(host.read_age_s)} (took ${host.took_s.toFixed(1)} s). `;
+  const every = `Read every ${duration(host.every_s)}, ${duration(host.timeout_s)} allowed per request.`;
+  if (host.state === 'not read') return `Not read yet. ${every}`;
+  if (host.state === 'reading') return `First reading under way (${duration(host.reading_for_s)} so far). ${every}`;
+  if (host.state === 'error') {
+    return `${read}Last attempt ${age(host.error_age_s)} failed${host.read_age_s === null
+      ? '; never read' : '; the jobs below are from the last good reading'}. ${every}`;
+  }
+  return `${read}${every}`;
+}
+
+function renderRemote(snap) {
+  const box = $('remote');
+  box.replaceChildren();
+  for (const host of snap.remote) {
+    const section = el('section', 'host');
+    section.dataset.host = host.name;
+    section.dataset.state = host.state;
+    section.appendChild(el('h3', null, `${host.name}: ${host.roots.join(', ')}`));
+    section.appendChild(el('p', 'muted', hostStatus(host)));
+    if (host.error) section.appendChild(el('p', 'warn host-error', host.error));
+    if (host.jobs.length) {
+      const table = el('table', 'table');
+      const head = el('tr');
+      for (const h of ['Job', 'State', 'Heartbeat', 'Progress', 'Time left', 'Submitted (UTC)',
+        'Why this state']) head.appendChild(el('th', null, h));
+      table.appendChild(el('thead')).appendChild(head);
+      const body = el('tbody');
+      for (const job of host.jobs) {
+        const row = el('tr');
+        row.dataset.job = `${host.name}:${job.root}/${job.name}`;
+        td(row, host.roots.length > 1 ? `${job.root}/${job.name}` : job.name);
+        td(row, stateLabel(job.state), `state s-${stateKey(job.state)}`);
+        td(row, age(job.heartbeat_age_s));
+        td(row, progress(job));
+        td(row, job.eta || '');
+        td(row, job.submitted_utc || '');
+        td(row, job.reason, ALERT_STATES.has(job.state) ? 'reason' : 'why');
+        body.appendChild(row);
+      }
+      table.appendChild(body);
+      section.appendChild(table);
+    } else if (host.read_age_s !== null) {
+      section.appendChild(el('p', 'muted', 'No job (job/job.json) in the folders directly under these roots.'));
+    }
+    box.appendChild(section);
+  }
+  $('remote-none').hidden = snap.remote.length > 0;
+}
+
 function render(snap) {
   if (!snap) return;
   // The tables are rebuilt on each update; the focused control is focused again after it
@@ -422,6 +483,8 @@ function render(snap) {
   renderLegend();
   renderCampaigns(snap);
   renderJobs(snap);
+  renderPolicy(snap);
+  renderRemote(snap);
   if (focused) {
     const again = document.querySelector(`[data-focus="${CSS.escape(focused)}"]`);
     if (again) again.focus({ preventScroll: true });

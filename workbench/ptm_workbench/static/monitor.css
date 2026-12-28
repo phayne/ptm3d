@@ -88,3 +88,7 @@ tr.selected td { background: var(--panel); }
 .dialog textarea { width: 100%; font: 12px/1.4 ui-monospace, Menlo, monospace; color: var(--fg); background: var(--panel); border: 1px solid var(--line); }
 .dialog-buttons { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 10px; }
 .dialog-buttons span { flex: 1; }
+
+.host { margin-bottom: 1.2em; }
+.host-error { white-space: pre-wrap; }
+#gpu-policy.warn { font-weight: 600; }
