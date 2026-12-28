@@ -275,7 +275,9 @@ def test_statistic_figure(tmp):
     values = written[("temperature", "max")]
     assert record["rendered"]["limits"] == [float(values.min()), float(values.max())]
     caption = (tmp / "tmax.caption.md").read_text()
-    assert "before the 50 K fill of the frames" in caption
+    assert "computed from the values the solve left, without a check: 0 K" in caption
+    assert "or a streamed step was missing, 50 K where a CPU facet failed" in caption
+    assert "200 K for a failed CPU column, and a NaN or infinite mean" in caption
 
 
 def test_local_patch_is_drawn_in_plan_view(tmp):
@@ -535,6 +537,87 @@ def test_wrong_frame_count_is_refused(tmp):
     assert (tmp / "m.partial.mp4").is_file()
     assert not (tmp / "m.mp4").exists() and not (tmp / "m.provenance.json").exists()
 
+
+
+# --- the run's completion record ------------------------------------------------------
+
+def _marker(root, code=0):
+    """run_complete.txt as the engine writes it."""
+    (Path(root) / "run_complete.txt").write_text(
+        f"status=complete\nexit_code={code}\nengine=abc1234\n")
+
+
+def test_completion_state_is_in_the_caption_and_record(tmp):
+    import warnings
+    root, _ = make_run(tmp / "old", icosphere(MOON_RADIUS_KM))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = export.figure(root, "temperature", tmp / "old_fig", step=1)
+    done = result.provenance["run"]["completion"]
+    assert done["state"] == "no record" and done["complete"] is False, done
+    caption = (tmp / "old_fig.caption.md").read_text()
+    assert ("Completion record: no completion record (the run predates it or did not "
+            "finish).") in caption, caption
+    assert "An engine without the completion record wrote 50 K, unmarked" in caption
+    assert "200 K at every step for a failed CPU column" in caption
+
+    root, _ = make_run(tmp / "done", icosphere(MOON_RADIUS_KM))
+    _marker(root)
+    result = export.figure(root, "temperature", tmp / "done_fig", step=1)
+    done = result.provenance["run"]["completion"]
+    assert done["state"] == "complete" and done["engines"] == ["abc1234"], done
+    caption = (tmp / "done_fig.caption.md").read_text()
+    assert "Completion record:" not in caption and "50 K, unmarked" not in caption
+    assert ("The run records that it finished (engine abc1234). Engines built from the "
+            "main branch since fc531c7 write no placeholder temperature; a build of "
+            "209774d before that merge could.") in caption, caption
+    result = export.figure(root, "temperature", tmp / "done_stat", stat="max")
+    assert "The run records that it finished" in (tmp / "done_stat.caption.md").read_text()
+    assert result.provenance["call"]["allow_incomplete"] is False
+
+
+def test_run_that_did_not_finish_is_refused_unless_asked(tmp):
+    import warnings
+    from ptm import runs
+    root, _ = make_run(tmp / "failed", icosphere(MOON_RADIUS_KM))
+    _marker(root, code=1)
+    # A path is refused by the reader, an opened run by the export
+    expect_raises(runs.RunIncompleteError, "exit_code=1",
+                  lambda: export.figure(root, "temperature", tmp / "a", step=0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run = runs.open(root, allow_incomplete=True)
+    exc = expect_raises(runs.RunIncompleteError, "allow_incomplete=True",
+                        lambda: export.figure(run, "temperature", tmp / "b", step=0))
+    assert "NOT complete" in str(exc)
+    assert not list(tmp.glob("b.*")), "a refused figure wrote files"
+    if have_ffmpeg():
+        expect_raises(runs.RunIncompleteError, "allow_incomplete=True",
+                      lambda: export.animation(run, "temperature", [0, 1], tmp / "m.mp4"))
+        assert not list(tmp.glob("m.*"))
+    result = export.figure(run, "temperature", tmp / "c", step=0, allow_incomplete=True)
+    assert result.provenance["call"]["allow_incomplete"] is True
+    assert export._marked_title("T", result.provenance["run"]["completion"]) == \
+        "T (run NOT complete)"
+    assert export._marked_title("", result.provenance["run"]["completion"]) == \
+        "(run NOT complete)"
+    assert export._marked_title("T", {"state": "no record"}) == "T"
+    assert result.provenance["rendered"]["title"].endswith("(run NOT complete)")
+    result = export.figure(run, "temperature", tmp / "e", step=0, title="",
+                           allow_incomplete=True)
+    assert result.provenance["rendered"]["title"] == "(run NOT complete)"
+    assert result.provenance["run"]["completion"]["state"] == "not complete"
+    caption = (tmp / "c.caption.md").read_text()
+    assert "Completion record: NOT complete: run_complete.txt records" in caption, caption
+
+    # A partial file: a write stopped part way, or the run is still writing
+    root, _ = make_run(tmp / "writing", icosphere(MOON_RADIUS_KM))
+    (root / "statistics" / "temperature_avg.bin.partial").write_bytes(b"x")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run = runs.open(root)
+    expect_raises(runs.RunIncompleteError, "interrupted write",
+                  lambda: export.figure(run, "temperature", tmp / "d", step=0))
 
 TESTS = [obj for name, obj in sorted(globals().items())
          if name.startswith("test_") and callable(obj)]
