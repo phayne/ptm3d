@@ -11,6 +11,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -23,6 +24,18 @@
 namespace ice {
 
 namespace {
+
+/// Close a written file and report whether all of it reached the disk. A failed
+/// write or a failed flush at close removes the file, so no truncated product
+/// is left under its name.
+bool closedComplete(std::ofstream& os, const std::string& path) {
+    os.close();
+    if (os) return true;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return false;
+}
+
 constexpr double MU = kWaterMoleculeMassKg;
 const double kNaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -510,7 +523,7 @@ bool writeIceRetentionProducts(const std::string& dir, const IceRetentionResult&
         const std::uint32_t N = static_cast<std::uint32_t>(v.size());
         os.write(reinterpret_cast<const char*>(&N), sizeof N);
         os.write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(float));
-        if (!os.good()) { if (err) *err = std::string("write failed: ") + dir + "/" + name; return false; }
+        if (!closedComplete(os, dir + "/" + name)) { if (err) *err = std::string("write failed: ") + dir + "/" + name; return false; }
         // Checksum of the bytes on disk: the count, then the values
         sums.emplace_back(name, crc32(v.data(), v.size() * sizeof(float), crc32(&N, sizeof N)));
         return true;
@@ -533,7 +546,7 @@ bool writeIceRetentionProducts(const std::string& dir, const IceRetentionResult&
         std::snprintf(hex, sizeof hex, "%08x", static_cast<unsigned>(s.second));
         os << "file_crc32: " << s.first << " " << hex << "\n";
     }
-    if (!os.good()) { if (err) *err = "write failed: " + dir + "/ice_retention.txt"; return false; }
+    if (!closedComplete(os, dir + "/ice_retention.txt")) { if (err) *err = "write failed: " + dir + "/ice_retention.txt"; return false; }
     return true;
 }
 
@@ -600,7 +613,7 @@ bool writeIceProductRecord(const std::string& path, const IceProductRecord& rec)
             os << "grain_density_source " << p.grain_density_source << "\n";
     }
     os << "criterion " << rec.criterion << "\n";
-    return os.good();
+    return closedComplete(os, path);
 }
 
 bool readIceProductRecord(const std::string& path, IceProductRecord& rec) {
@@ -658,7 +671,7 @@ bool writeFaceH(const std::string& path, const std::vector<double>& H) {
     const std::uint32_t N = static_cast<std::uint32_t>(H.size());
     os.write(reinterpret_cast<const char*>(&N), sizeof N);
     os.write(reinterpret_cast<const char*>(H.data()), H.size() * sizeof(double));
-    return os.good();
+    return closedComplete(os, path);
 }
 
 bool readFaceH(const std::string& path, std::vector<double>& H) {

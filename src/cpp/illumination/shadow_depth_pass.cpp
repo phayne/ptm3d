@@ -21,6 +21,17 @@ namespace ptm {
 namespace shadowdepth {
 namespace {
 
+/// Close a written file and report whether all of it reached the disk. A failed
+/// write or a failed flush at close removes the file, so no truncated product
+/// is left under its name.
+bool closedComplete(std::ofstream& o, const std::string& path) {
+    o.close();
+    if (o) return true;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return false;
+}
+
 using Vec3 = std::array<double, 3>;
 
 /// Euclidean length of a.
@@ -60,7 +71,7 @@ bool writeFrame(const std::string& path, const std::vector<float>& v) {
     o.write(reinterpret_cast<const char*>(&n), sizeof(uint32_t));
     o.write(reinterpret_cast<const char*>(v.data()),
             static_cast<std::streamsize>(v.size() * sizeof(float)));
-    return static_cast<bool>(o);
+    return closedComplete(o, path);
 }
 
 /// Write a chunk-merge sum: uint32 count, then float64[F]. Returns false on an I/O error.
@@ -71,7 +82,7 @@ bool writeRawSum(const std::string& path, const std::vector<double>& v) {
     o.write(reinterpret_cast<const char*>(&n), sizeof(uint32_t));
     o.write(reinterpret_cast<const char*>(v.data()),
             static_cast<std::streamsize>(v.size() * sizeof(double)));
-    return static_cast<bool>(o);
+    return closedComplete(o, path);
 }
 
 /// Write a chunk-merge count: uint32 count, then uint32[F]. Returns false on an I/O error.
@@ -82,7 +93,7 @@ bool writeRawCount(const std::string& path, const std::vector<uint32_t>& v) {
     o.write(reinterpret_cast<const char*>(&n), sizeof(uint32_t));
     o.write(reinterpret_cast<const char*>(v.data()),
             static_cast<std::streamsize>(v.size() * sizeof(uint32_t)));
-    return static_cast<bool>(o);
+    return closedComplete(o, path);
 }
 
 /// Frame index string for epoch k, with the width rule of every per-step product
@@ -752,7 +763,7 @@ bool runShadowDepthPass(const PassInputs& in, std::string& err) {
         std::ofstream o(mp);
         if (!o) { err = "shadow depth: cannot write " + mp; return false; }
         o << js.str() << "\n";
-        if (!o.good()) { err = "shadow depth: failed writing " + mp; return false; }
+        if (!closedComplete(o, mp)) { err = "shadow depth: failed writing " + mp; return false; }
     }
 
     std::cout << "[shadow-depth] " << rays_cast << " rays cast; wrote "

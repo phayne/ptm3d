@@ -8,6 +8,10 @@ the exit code, run_complete.txt, and that no partial file is left behind:
   - statistics/ read-only: exit 1, no run_complete.txt, no statistics file;
   - temperature/ read-only: exit 1, no run_complete.txt, no temperature frame;
   - a run_complete.txt left by an earlier run is removed by a run that fails;
+  - body_positions.csv, statistics/effective_albedo.bin or metadata.txt taken by a directory:
+    exit 1, no run_complete.txt, no partial file;
+  - a file-size limit of 1024 bytes (RLIMIT_FSIZE, SIGXFSZ ignored), which cuts every larger
+    output file short: exit 1, no run_complete.txt, no truncated .bin file;
   - with --disk-image (macOS only): the output directory on a small disk image with no free
     space, exit 1, no truncated .bin file.
 
@@ -19,6 +23,8 @@ Pass: exit 0.
 """
 import argparse
 import os
+import resource
+import signal
 import shutil
 import stat
 import subprocess
@@ -85,14 +91,57 @@ def check(ok, what):
         FAILURES.append(what)
 
 
-def run(binary, out, log):
-    """Run the engine with its output in out. Returns the exit code."""
+def run(binary, out, log, file_size_limit=None):
+    """Run the engine with its output in out. Returns the exit code.
+
+    The log is collected through a pipe, so a file-size limit set for the engine
+    does not cut the log itself.
+    """
     cfg = Path(log).with_suffix(".yaml")
     cfg.write_text(CONFIG.format(out=out))
-    with open(log, "w") as f:
-        p = subprocess.run([str(binary), "--config", str(cfg)], stdout=f, stderr=subprocess.STDOUT,
-                           env={**os.environ, "OMP_NUM_THREADS": "2"}, timeout=900)
+
+    def limit():
+        if file_size_limit is not None:
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
+
+    p = subprocess.run([str(binary), "--config", str(cfg)], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, preexec_fn=limit,
+                       env={**os.environ, "OMP_NUM_THREADS": "2"}, timeout=900)
+    Path(log).write_bytes(p.stdout)
     return p.returncode
+
+
+def truncated_bins(out):
+    """Every .bin whose size disagrees with its uint32 count header (float32 values)."""
+    bad = []
+    for p in out.rglob("*.bin"):
+        raw = p.read_bytes()
+        if len(raw) < 4 or len(raw) != 4 + 4 * int.from_bytes(raw[:4], "little"):
+            bad.append(str(p.relative_to(out)))
+    return sorted(bad)
+
+
+def taken_by_directory_case(binary, tmp, rel, label):
+    """Create a directory where the run writes the file rel, so the file cannot be written."""
+    out = tmp / label
+    (out / rel).mkdir(parents=True)
+    (out / rel / "keep").write_text("a directory, not the output file\n")
+    rc = run(binary, out, tmp / f"{label}.log")
+    check(rc == 1, f"{label}: exit code 1 (got {rc})")
+    check(not (out / "run_complete.txt").exists(), f"{label}: no run_complete.txt")
+    check(not partials(out), f"{label}: no partial file left")
+
+
+def file_size_limit_case(binary, tmp):
+    """Cut every output file larger than 1024 bytes, as a disk that fills mid-file does."""
+    out = tmp / "file_size_limit"
+    rc = run(binary, out, tmp / "file_size_limit.log", file_size_limit=1024)
+    check(rc == 1, f"file-size limit: exit code 1 (got {rc})")
+    check(not (out / "run_complete.txt").exists(), "file-size limit: no run_complete.txt")
+    check(not partials(out), "file-size limit: no partial file left")
+    bad = truncated_bins(out)
+    check(not bad, f"file-size limit: no truncated .bin file ({', '.join(bad) or 'none'})")
 
 
 def partials(out):
@@ -172,6 +221,12 @@ def main():
         else:
             read_only_case(binary, tmp, "statistics", "statistics_read_only")
             read_only_case(binary, tmp, "temperature", "temperature_read_only")
+
+        taken_by_directory_case(binary, tmp, "body_positions.csv", "body_positions_is_dir")
+        taken_by_directory_case(binary, tmp, "statistics/effective_albedo.bin",
+                                "effective_albedo_is_dir")
+        taken_by_directory_case(binary, tmp, "metadata.txt", "metadata_is_dir")
+        file_size_limit_case(binary, tmp)
 
         if args.disk_image:
             if sys.platform != "darwin":
