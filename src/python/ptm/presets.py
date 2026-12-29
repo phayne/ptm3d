@@ -32,7 +32,9 @@ Examples
 from __future__ import annotations
 
 import copy
+import fnmatch
 import math
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -387,6 +389,27 @@ class ModelType:
         return {"resolution": row["resolution"], "start_time": row["start_time"],
                 "spinup_accuracy_K": DEFAULT_SPINUP_ACCURACY_K}
 
+    def place(self) -> Optional[Dict[str, str]]:
+        """How a setup of this model type is put at a place on its body (``where`` of :func:`build`).
+
+        Returns
+        -------
+        dict or None
+            None for a global body, which covers the whole surface (``where``
+            None). Any other model type is put at a place: ``{"syntax":
+            "LAT,LON", "text": ...}``, ``where`` being the latitude and
+            longitude in degrees, north and east positive.
+        """
+        if self.id == GLOBAL_BODY:
+            return None
+        return dict(_PLACE)
+
+
+# The place of a model type other than a global body (ModelType.place).
+_PLACE = {"syntax": "LAT,LON",
+          "text": ("Latitude and longitude [deg] of the place, north and east positive, as "
+                   "LAT,LON")}
+
 
 _GLOBAL = ModelType(
     id=GLOBAL_BODY,
@@ -445,6 +468,131 @@ _SPINUP_LOCK = ("set from the accuracy criterion (choice spinup_accuracy_K), the
 _SPINUP_LOCK_DEFAULT = (_SPINUP_LOCK + "; the measured spin-up lengths hold this key at its "
                         "engine default")
 
+# Keys that set the spin-up: its length, cadence, seed, extrapolation, the indirect flux it
+# uses, or a saved state that replaces it. One control sets the spin-up (the accuracy
+# criterion), so none of them may be edited. Any other thermal key named like one
+# (_SPINUP_PREFIXES) is locked too, so that a new engine key of this kind is locked until
+# someone decides otherwise; test_presets_edits checks that every key whose doc names the
+# spin-up is here or in _SPINUP_ALLOWED.
+_SPINUP_KEYS = (
+    "thermal.equilibration_orbits", "thermal.equilibration_steps_per_day",
+    "thermal.equilibration_samples_per_diurnal_cycle", "thermal.equilibration_cycles",
+    "thermal.equilibration_target_K", "thermal.equilibration_stop_on_certificate",
+    "thermal.eq_extrapolation.method", "thermal.eq_extrapolation.order_p",
+    "thermal.eq_extrapolation.tol_K", "thermal.eq_extrapolation.hold_K",
+    "thermal.initial_state_file", "thermal.state_restore_allow_mismatch",
+    "thermal.eq_indirect_flux_file", "thermal.eq_indirect_source", "thermal.eq_indirect_passes",
+    "thermal.eq_indirect_subcycle", "thermal.spinup_seed", "thermal.seed_anchor",
+    "thermal.seed_indirect", "thermal.seed_window", "thermal.seed_seasonal",
+    "thermal.seed_seasonal_phases", "thermal.seed_seasonal_samples",
+    "thermal.seed_seasonal_min_correction_K", "thermal.seed_seasonal_window_days",
+    "thermal.seed_anchor_refuse_two_timescale", "thermal.analytic_seed_cycles",
+)
+_SPINUP_PREFIXES = ("thermal.equilibration_", "thermal.eq_", "thermal.seed_", "thermal.spinup_")
+
+# Keys whose doc mentions the spin-up but which do not set it, with the reason each may be
+# edited (or is locked by another rule).
+_SPINUP_ALLOWED = {
+    "simulation.spice_coverage_strict": (
+        "chooses whether epochs outside the SPICE kernels stop the run or use Keplerian "
+        "positions; it does not set the spin-up (an edit is warned about)"),
+    "thermal.integration_days": "statistics window only; locked when a preset writes the lead-in",
+    "thermal.integration_steps": "statistics window only; locked when a preset writes the lead-in",
+    "thermal.integration_offset_days": (
+        "statistics window only; locked when a preset writes the lead-in"),
+    "thermal.integration_offset_steps": (
+        "statistics window only; locked when a preset writes the lead-in"),
+    "thermal.final_state_file": "writes the state at the end of the run; read by nothing in it",
+    "thermal.indirect_mean_out_file": (
+        "writes the mean indirect flux after the run's coupling; read by nothing in it"),
+    "thermal.gpu_rethermal": "a GPU solver option, locked at its engine default",
+    "illumination.resolve_occultations": "eclipse physics, not the spin-up (warned about)",
+    "radiation.exchange_selection": "radiation coupling, not the spin-up (warned about)",
+    "radiation.min_coupling_iterations": "radiation coupling, not the spin-up (warned about)",
+}
+
+# Keys of the lead-in, by which a run starts before its window and its statistics skip
+# the steps before it (a terrain setup writes them). Locked when a preset writes them.
+_LEAD_IN_KEYS = ("simulation.start_time_offset_seconds", "thermal.integration_days",
+                 "thermal.integration_steps", "thermal.integration_offset_days",
+                 "thermal.integration_offset_steps")
+_LEAD_IN_LOCK = ("set by the setup's lead-in, which starts the run before the window and "
+                 "keeps the statistics to the window; change the window in the setup form")
+
+# Keys locked because an edit would undo a choice of the setup form by another route.
+_START_LOCK = ("chosen in the setup form: the window start (choice start_time); this offset "
+               "would move the run's start away from it")
+_MESH_LOCK = ("the mesh is chosen in the setup form (the icosphere level, or a terrain mesh and "
+              "its place); this key would load, move or scale another one")
+_BYPASS_LOCKS = {
+    "simulation.start_time_offset_seconds": _START_LOCK,
+    "mesh.import_file": _MESH_LOCK, "mesh.occluder_file": _MESH_LOCK,
+    "mesh.scale_factor": _MESH_LOCK, "mesh.use_topographic": _MESH_LOCK,
+    "mesh.topo_directory": _MESH_LOCK, "mesh.latitude_override": _MESH_LOCK,
+    "mesh.longitude_override": _MESH_LOCK,
+}
+# generic_body.name, config_file, an orbit (semi_major_axis_au > 0) or a spin
+# (period_hours > 0) makes the engine use a generic body instead of the built-in one
+# (GenericBodyParams::isConfigured, config_parser.h); the other keys are read only then.
+_GENERIC_BODY_LOCK = ("the body is the built-in {body}, chosen in the setup form; "
+                      "generic_body.name, config_file, orbit or spin would replace it with a "
+                      "generic body, and the other generic_body keys are read only for one")
+# Radiation between faces and its view factors are the model type's: a global body is
+# convex, and a view-factor build needs the partner-cap check of a setup that plans it.
+_RADIATION_KEYS = ("radiation.enabled", "radiation.view_factor_file")
+_RADIATION_LOCK = "set by the model type, with radiation.enabled: {reason}"
+# GPU solver options whose effect on the temperatures the setups do not state: at their
+# engine defaults only. thermal.use_gpu itself may be edited (GPU admission decides).
+_GPU_LOCKED_KEYS = ("thermal.gpu_column_precision", "thermal.gpu_flux_forcing",
+                    "thermal.gpu_rethermal")
+_GPU_LOCK = "a GPU solver option, held at its engine default by the setups"
+# The partner limit of a view-factor build, before a setup may raise it.
+_MAX_NEIGHBORS_LOCK = ("raised by the terrain setup; not editable here ("
+                       + config.VF_NOT_OFFERED + ")")
+# Depth-grid keys an edit may make finer or deeper than the engine default, never coarser
+# or shallower: m layers per skin depth, the bottom at b skin depths (config_parser.h).
+_RAISE_FROM_DEFAULT = ("thermal.thermal_m", "thermal.thermal_b")
+
+# Albedo keys: an edit of one changes the albedo law the spin-up length was measured with.
+_ALBEDO_KEYS = ("thermophysical.incidence_angle_albedo", "thermophysical.albedo_model",
+                "thermophysical.albedo_override", "thermophysical.use_default_albedo",
+                "illumination.use_albedo_map", "illumination.albedo_map",
+                "illumination.albedo_maps_directory")
+
+# Keys an edit of which changes no temperature of the run, with the reason (fnmatch
+# patterns). An edit of any other key, a key not listed here included, is in the review's
+# one warning: the spin-up length was measured without it.
+_NO_TEMPERATURE_EFFECT = {
+    "output.*": "what is written, not what is computed",
+    "mesh.export_basic": "writes the mesh to VTK",
+    "thermal.compute_statistics": "statistics of the computed temperatures",
+    "thermal.integration_*": "the window of the statistics",
+    "thermal.final_state_file": "the state is written after the run",
+    "thermal.indirect_mean_out_file": "written after the radiation coupling",
+    "thermal.checkpoint_lookahead_steps": (
+        "the extra point is neither exported nor in the statistics (its doc)"),
+    "thermal.checkpoint_every_output_steps": "not implemented: a warning only (its doc)",
+    "thermal.batch_checkpoint_dir": "where checkpoint partials are written",
+    "*.verbose": "printing only",
+    "*_advisor": "an advisory printed before the run",
+    "*.gpu_devices": "which GPUs run the work, not what it computes",
+    "*.gpu_device_ids": "which GPUs run the work, not what it computes",
+    "*.gpu_inter_batch_pause_ms": "a pause between GPU batches",
+    "gpu.placement_policy": "which GPUs hold which pool",
+    "gpu.placement_margin_gib": "which GPUs hold which pool",
+    "illumination.bvh_cache_file": "a cache of the shadow-ray tree",
+    "flux_cubes.*": "flux cubes are computed beside the run",
+    "shadow_depth.*": "shadow depths are computed beside the run",
+    # The ice product: the accumulator reads the temperatures and never writes them
+    # (iceAccumulateBatchColumn takes the batch const, ptm_thermal_sim.cpp), and the
+    # ice_stability keys are read only by the check before the run and the product after
+    # it (iceRetentionParamsFor and computeIceStabilityDepths).
+    "thermal.compute_ice_stability": "the ice product reads the temperatures, never writes them",
+    "thermal.ice_stability.*": "parameters of the ice product, computed after the run",
+    "advanced.default_visible_albedo": "not read by the engine (its doc)",
+    "thermophysical.albedo_hapke_w": "logged only (its doc)",
+}
+
 
 @dataclass(frozen=True)
 class KeyState:
@@ -472,6 +620,10 @@ class KeyState:
     minimum : object
         For a key that may be raised but not lowered, the smallest value an
         edit may set; None otherwise.
+    meaning : str
+        What ``value`` means when it is a placeholder, e.g. ``"the body's
+        value"`` for ``thermal.geothermal_heat_flow: -1``
+        (:func:`ptm.config.placeholder_meaning`); ``""`` otherwise.
     """
 
     key: str
@@ -482,6 +634,7 @@ class KeyState:
     editable: bool
     locked: str
     minimum: Any
+    meaning: str = ""
 
 
 @dataclass(frozen=True)
@@ -511,8 +664,8 @@ class Setup:
         warnings: a level above the one the spin-up ladder ran on, a level
         above 6 (output size), a Europa start date that is not one of the
         ladder's, and a custom output step longer than the cadence offered;
-        after edits, :meth:`check` and a warning per edit that can change
-        the temperatures.
+        after edits, :meth:`check` and one warning listing the edits that
+        can change the temperatures.
     header : str
         Comment at the top of the written config.
     edits : dict
@@ -612,20 +765,34 @@ class Setup:
 
         ``flat`` is this (unedited) setup's config, flattened.
         """
+        rows = {k: (source, reason) for k, _, source, reason in self.changed}
         if key in _FORM_KEYS:
             return _FORM_LOCK.format(what=_FORM_KEYS[key]), None
-        if any(k == key and source == "user" for k, _, source, _ in self.changed):
+        if rows.get(key, ("",))[0] == "user":
             return _FORM_LOCK.format(what="a choice of this setup"), None
         if key == "output.directory":
             return _JOB_LOCK, None
         if _is_spinup_key(key):
             return (_SPINUP_LOCK if key in flat else _SPINUP_LOCK_DEFAULT), None
+        if key in _LEAD_IN_KEYS and key in flat:
+            return _LEAD_IN_LOCK, None
+        if key in _BYPASS_LOCKS:
+            return _BYPASS_LOCKS[key], None
+        if key.startswith("generic_body."):
+            return _GENERIC_BODY_LOCK.format(body=self.body), None
+        if key in _RADIATION_KEYS:
+            why = rows.get("radiation.enabled", ("", "the engine default (off)"))[1]
+            return _RADIATION_LOCK.format(reason=why), None
+        if key in _GPU_LOCKED_KEYS:
+            return _GPU_LOCK, None
         if key in config.VF_METHOD_KEYS and key not in config.VF_KEYS_ALLOWED_ABOVE_DEFAULT:
+            if key in RAISE_ONLY_KEYS:
+                return _MAX_NEIGHBORS_LOCK, None
             return config.VF_NOT_OFFERED, None
         floor = None
-        if key in config.VF_KEYS_ALLOWED_ABOVE_DEFAULT:
+        if key in config.VF_KEYS_ALLOWED_ABOVE_DEFAULT or key in _RAISE_FROM_DEFAULT:
             floor = config.schema()[key].default        # validate() refuses less
-        if key in RAISE_ONLY_KEYS and key in flat:
+        if key in (RAISE_ONLY_KEYS + _RAISE_FROM_DEFAULT) and key in flat:
             ok, written = config._read(flat, key)
             if ok and (floor is None or written > floor):
                 floor = written
@@ -636,13 +803,20 @@ class Setup:
 
         A key may not be edited when the setup form chooses it (body, start,
         window, level, threads, and any key the setup wrote from a choice),
-        when the job sets it (the output folder),
-        when it sets the spin-up (the length follows from the accuracy
-        criterion, the one spin-up control), and when it is a view-factor
-        method key (:data:`ptm.config.VF_METHOD_KEYS`; setup offers standard
-        sparse view factors only) other than one that may be raised
-        (:data:`ptm.config.VF_KEYS_ALLOWED_ABOVE_DEFAULT`). A key of
-        :data:`RAISE_ONLY_KEYS` the setup wrote may be raised, not lowered.
+        or another key would undo that choice (a start offset, a mesh
+        loaded, moved or scaled, any ``generic_body`` key, which replaces or
+        describes a generic body); when the job sets it (the output folder);
+        when it sets the spin-up (:data:`_SPINUP_KEYS`: the length follows
+        from the accuracy criterion, the one spin-up control) or is a
+        lead-in key the preset wrote; when the model type sets it
+        (``radiation.enabled`` and ``radiation.view_factor_file``); when it
+        is a GPU solver option (:data:`_GPU_LOCKED_KEYS`); and when it is a
+        view-factor method key (:data:`ptm.config.VF_METHOD_KEYS`; setup
+        offers standard sparse view factors only) other than one that may
+        be raised (:data:`ptm.config.VF_KEYS_ALLOWED_ABOVE_DEFAULT`). A key
+        of :data:`RAISE_ONLY_KEYS` the setup wrote may be raised, not
+        lowered; so may the depth grid (``thermal_m``, ``thermal_b``) from
+        its engine default.
 
         Returns
         -------
@@ -658,7 +832,8 @@ class Setup:
             value, source, reason = rows.get(key, (spec.default, "engine default", ""))
             locked, floor = base._edit_rule(key, base_flat)
             out.append(KeyState(key, value, source, reason, base_flat.get(key, spec.default),
-                                not locked, locked, floor))
+                                not locked, locked, floor,
+                                config.placeholder_meaning(key, value)))
         return out
 
     def with_edits(self, edits: Mapping[str, Any], *, text: bool = False) -> "Setup":
@@ -675,10 +850,14 @@ class Setup:
         Every edited key is in :attr:`changed` with source
         :data:`ADVANCED_SOURCE` and a reason that keeps the preset's value
         and reason beside it; the header lists the edits, so the written
-        config records them; the issues are :meth:`check` of the edited
-        config, the preset's own warnings, and a warning for each edit
-        outside ``output:``, since the spin-up length was measured without
-        it.
+        config records them. An edit of a key outside the exempt table
+        (:data:`_NO_TEMPERATURE_EFFECT`, keys that change no temperature)
+        can change the temperatures, which the spin-up length was measured
+        without: the header's spin-up and albedo statements are rewritten
+        to say NOT TESTED (:meth:`_edited_header`), the reasons of the
+        spin-up and lead-in keys the preset wrote say so too, and the issues
+        (:meth:`check` of the edited config and the preset's own warnings)
+        gain one warning that lists those edits.
 
         Parameters
         ----------
@@ -731,7 +910,11 @@ class Setup:
             if floor is not None and value < floor:
                 why = rows[key][2] if key in rows else (
                     f"{key} is a view-factor key; {config.VF_NOT_OFFERED} below its engine "
-                    f"default.")
+                    f"default." if key in config.VF_METHOD_KEYS else
+                    f"The spin-up ladders were measured with the engine's depth grid "
+                    f"({config.schema()[key].doc.splitlines()[-1].strip()} = "
+                    f"{config._scalar(config.schema()[key].default)}); an edit may make it finer "
+                    f"or deeper, never coarser or shallower.")
                 raise PresetError(f"{key} = {value!r} is below {floor!r}, the smallest allowed: "
                                   f"it may be raised, never lowered. {why}")
             if _same(value, flat.get(key, specs[key].default)):
@@ -762,22 +945,85 @@ class Setup:
                                 f"Edited in the Advanced editor; not written by the preset "
                                 f"({was}).")
             lines.append(f"  {key}: {config._scalar(value)} ({was})")
-        header = (self.header + "\nAdvanced edits, not part of the preset (source "
+        # Edits that can change the temperatures: the preset's spin-up was measured without
+        # them, so nothing the preset measured is claimed for this config
+        warned = [key for key in applied if not _exempt(key)]
+        accuracy = self.choices.get("spinup_accuracy_K", DEFAULT_SPINUP_ACCURACY_K)
+        if warned:
+            note = (f"{_NOT_TESTED} for this config (Advanced edits: {', '.join(warned)}); "
+                    f"the preset measured this for its own config only. ")
+            for key, (value, source, reason) in list(changed.items()):
+                if source == "preset" and (_is_spinup_key(key) or key in _LEAD_IN_KEYS):
+                    changed[key] = (value, source, note + reason)
+        header = (self._edited_header(applied, warned, accuracy)
+                  + "\nAdvanced edits, not part of the preset (source "
                   f"{ADVANCED_SOURCE!r} in the review):\n" + "\n".join(lines))
         own = [i for i in self.issues if i not in config.validate(self.config)]
         issues = self.check(cfg) + own
-        for key, value in applied.items():
-            if key.split(".", 1)[0] == "output":
-                continue
+        if warned:
+            gpu = [k for k in warned if k.endswith(".use_gpu")]
             issues.append(config.Issue(
-                key, "warning",
-                f"{key} was edited away from the preset. The preset's spin-up length was "
-                f"measured without this change, so the accuracy criterion is not checked for it.",
-                "Check the spin-up for this change (a run with a longer spin-up should not "
-                "differ by more than the criterion), or undo the edit."))
+                ", ".join(warned), "warning",
+                f"Not checked: {len(warned)} Advanced edit(s) can change the temperatures: "
+                f"{', '.join(warned)}. The preset's spin-up length, and its {accuracy:g} K "
+                f"accuracy criterion, were measured without them"
+                + (f"; the spin-up ladders were measured on the CPU, and {', '.join(gpu)} "
+                   f"runs the GPU solver" if gpu else "")
+                + ". The config's header says NOT TESTED.",
+                "Check the spin-up for these edits (a run with a longer spin-up should not "
+                "differ by more than the criterion), or undo them."))
         return replace(self, config=cfg,
                        changed=[(key, *changed[key]) for key in sorted(changed, key=order.index)],
                        issues=issues, header=header, edits=applied, preset=self)
+
+    def _edited_header(self, applied: Mapping[str, Any], warned: Sequence[str],
+                       accuracy: float) -> str:
+        """This setup's header with every statement an edit makes untrue rewritten.
+
+        With an edit that can change the temperatures (``warned``), the
+        spin-up line says the length is the preset's and NOT TESTED for this
+        config, and the criterion does not apply; the lines on what the
+        length was measured over and what it covers are dropped; a lead-in
+        line says its settling is NOT TESTED; and any other line that claims
+        a measurement is withdrawn. An edit of an albedo key
+        (:data:`_ALBEDO_KEYS`) rewrites the albedo line. A line that names
+        an edited key is withdrawn. Lines are rewritten, never appended to.
+        """
+        lines = self.header.splitlines()
+        if not warned:
+            return self.header
+        albedo = [k for k in applied if k in _ALBEDO_KEYS]
+        orbits = self.config.get("thermal", {}).get("equilibration_orbits")
+        length = _length_text(self.body, orbits) if orbits is not None else "the length"
+        edited = ", ".join(warned)
+        out = lines[:1]
+        for line in lines[1:]:
+            law = _HEADER_ALBEDO.match(line)
+            lead = _HEADER_LEAD_IN.match(line)
+            named = [k for k in applied if k in line or f"({k.rsplit('.', 1)[-1]} " in line]
+            if line.startswith(_HEADER_SPINUP):
+                out.append(f"Spin-up: {length} from the preset, {_NOT_TESTED} for this config "
+                           f"(Advanced edits: {edited}); the {accuracy:g} K accuracy criterion "
+                           f"does not apply to this run.")
+            elif line.startswith(_HEADER_COVERAGE) or line == _SPINUP_SCOPE:
+                continue
+            elif law and albedo:
+                shown = ", ".join(f"{k}: {config._scalar(applied[k])}" for k in albedo)
+                out.append(f"Albedo: edited in the Advanced editor ({shown}), {_NOT_TESTED}: the "
+                           f"preset's spin-up length was measured with {law.group('law')}.")
+            elif law and not named:
+                out.append(line)
+            elif lead:
+                out.append(f"The run starts {lead.group('days')} days before your window (the "
+                           f"preset's lead-in; its settling is {_NOT_TESTED} for this config); "
+                           f"{lead.group('rest')}")
+            elif named or _CLAIM.search(line):
+                about = f" on {', '.join(named)}" if named else ""
+                out.append(f"(A statement of the preset{about} is withdrawn: it held for the "
+                           f"preset's config and is {_NOT_TESTED} for this one.)")
+            else:
+                out.append(line)
+        return "\n".join(out)
 
     def diff(self, other: Mapping[str, Any]) -> List[Tuple[str, Any, Any, str]]:
         """Keys whose value differs between this config and another, with the reason.
@@ -1584,9 +1830,28 @@ def _is_start_time(value: Any) -> bool:
 
 
 def _is_spinup_key(key: str) -> bool:
-    """True for a thermal key that sets the spin-up (length, cadence or seed)."""
-    leaf = key.split(".", 1)[1] if key.startswith("thermal.") else ""
-    return leaf.startswith(("equilibration_", "seed_", "spinup_"))
+    """True for a key that sets the spin-up (:data:`_SPINUP_KEYS`, or a thermal key named like one)."""
+    return key in _SPINUP_KEYS or (key.startswith(_SPINUP_PREFIXES)
+                                   and key not in _SPINUP_ALLOWED)
+
+
+def _exempt(key: str) -> str:
+    """Why an edit of ``key`` changes no temperature (:data:`_NO_TEMPERATURE_EFFECT`), or ""."""
+    return next((why for pattern, why in _NO_TEMPERATURE_EFFECT.items()
+                 if fnmatch.fnmatchcase(key, pattern)), "")
+
+
+# A header line that states something was measured or checked for the preset's config
+# (Setup._edited_header withdraws such a line once an edit can change the temperatures).
+_CLAIM = re.compile(r"\b(measured|checked|tested|settles?|settled|verified|validated|matched)\b",
+                    re.IGNORECASE)
+_NOT_TESTED = "NOT TESTED"
+# Header lines of a preset, as build() and a model type's builder write them.
+_HEADER_SPINUP = "Spin-up accuracy criterion "
+_HEADER_COVERAGE = "Spin-up length measured over "
+_HEADER_ALBEDO = re.compile(r"^Albedo law: (?P<law>.*), status: .*$")
+_HEADER_LEAD_IN = re.compile(r"^The run starts (?P<days>\S+) days before your window so the "
+                             r"spin-up settles into the output step; (?P<rest>.*)$")
 
 
 def _flat(cfg: Mapping[str, Any], specs: Mapping[str, Any],

@@ -914,6 +914,97 @@ def _plain_thermophysical_issue(key: str, leaf: str, name: str, value: Any, gene
     return Issue(key, severity, message, _builtin_action(name, value, flat))
 
 
+#: Number keys whose value stands for something else when it is a placeholder:
+#: ``{key: (test, meaning, the engine's words)}``. The test is ``"<0"``, ``"<=0"``,
+#: ``"==-1"``, ``"<=-900"`` or ``"any"``; the words are quoted from the key's
+#: doc or the header comments of config_parser.h, which test_presets_edits
+#: checks. The thermophysical overrides are applied at >= 0 (albedo) and > 0
+#: (the others), ptm_thermal_sim.cpp (hasThermophysicalOverrides).
+_BODY = "the body's value"
+_SECTION_OVERRIDES = "A negative value leaves the body's value."
+PLACEHOLDERS: Dict[str, Tuple[str, str, str]] = {
+    "mesh.latitude_override": ("<=-900", "off", "Applied when latitude_override > -900 "
+                                                "(default -999 = off)"),
+    "mesh.longitude_override": ("<=-900", "unset (read with latitude_override)",
+                                "Applied when latitude_override > -900"),
+    "thermal.equilibration_steps_per_day": (
+        "==-1", "unset: equilibration_samples_per_diurnal_cycle applies", "-1 = unset"),
+    "thermal.equilibration_samples_per_diurnal_cycle": ("<=0", "the output cadence",
+                                                        "<= 0 = the output cadence"),
+    "thermal.equilibration_cycles": ("==-1", "1 replay", "-1 = 1 replay"),
+    "thermal.integration_days": ("==-1", "the output window", "-1 = the output window"),
+    "thermal.integration_steps": ("<=0", "unset: integration_days applies",
+                                  "integration_steps (> 0 takes precedence)"),
+    "thermal.geothermal_heat_flow": ("<=0", _BODY, "<= 0 = the body's value"),
+    "thermal.analytic_seed_cycles": ("==-1", "follows spinup_seed",
+                                     "-1 (default): follow spinup_seed"),
+    "thermal.ice_stability.grain_density_kgm3": ("==-1", _BODY, "-1 = the body's value"),
+    "thermal.ice_stability.n_depth_subsamples": ("==-1", "every depth node",
+                                                 "-1 = every depth node"),
+    "generic_body.orbit.semi_major_axis_au": ("<=0", "no orbit given",
+                                              "semi_major_axis_au > 0 marks the orbit as given"),
+    "generic_body.spin.period_hours": ("<=0", "no spin given",
+                                       "(key period_hours) > 0 marks the spin as given"),
+    "generic_body.surface.chi": ("==-1", "2.7", "(-1 = 2.7)"),
+    "thermophysical.constant_thermal_inertia": ("<=0", "off: " + _BODY, _SECTION_OVERRIDES),
+    "thermophysical.albedo_override": ("<0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.emissivity_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.ks_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.kd_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.H_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.albedo_hapke_w": ("<0", "derived from the Bond albedo A0, for the log",
+                                      "<0 = derived from the Bond albedo A0 for the log"),
+    "advanced.default_visible_albedo": ("any", "not read by the engine",
+                                        "not read by the engine"),
+}
+for _leaf in ("eccentricity", "inclination_deg", "lon_ascending_node_deg", "arg_perihelion_deg",
+              "mean_anomaly_deg"):
+    PLACEHOLDERS[f"generic_body.orbit.{_leaf}"] = (
+        "<0", "not applied", "The angles and the eccentricity are applied when >= 0")
+for _leaf in ("albedo", "emissivity", "ks", "kd", "rhos", "rhod", "H", "cp0", "Qb"):
+    PLACEHOLDERS[f"generic_body.surface.{_leaf}"] = ("==-1", "not set", "(-1 = not set)")
+
+#: Number keys with a negative default whose docs state no meaning for it, and why none is shown.
+PLACEHOLDERS_NONE: Dict[str, str] = {
+    "generic_body.shape.radius_km": "its doc states no meaning for -1; read for a generic body only",
+    "generic_body.spin.pole_ra_deg": "its doc states no meaning for -1; read for a generic body only",
+    "generic_body.spin.pole_dec_deg": (
+        "its doc states no meaning for -1; read for a generic body only"),
+}
+
+_PLACEHOLDER_TESTS = {
+    "<0": lambda v: v < 0, "<=0": lambda v: v <= 0, "==-1": lambda v: v == -1,
+    "<=-900": lambda v: v <= -900, "any": lambda v: True,
+}
+
+
+def placeholder_meaning(key: str, value: Any) -> str:
+    """What a placeholder value of a key stands for, e.g. ``"the body's value"``; ``""`` otherwise.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    value : object
+        Its value.
+
+    Returns
+    -------
+    str
+        The meaning from :data:`PLACEHOLDERS` when ``value`` is a number
+        that passes the key's test, else ``""``.
+    """
+    entry = PLACEHOLDERS.get(key)
+    if entry is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    return entry[1] if _PLACEHOLDER_TESTS[entry[0]](value) else ""
+
+
+# Hexadecimal text, which the engine reads for a number key as a number: refused in an edit
+# of a key that is not an integer, where it is a mistake rather than a way to write a value.
+_HEX_TEXT = re.compile(r"\s*[+-]?0[xX]")
+
+
 def engine_value(key: str, value: Any) -> Any:
     """The value the engine reads for one key, as a plain Python value.
 
@@ -948,6 +1039,12 @@ def engine_value(key: str, value: Any) -> Any:
     spec = schema().get(key) if isinstance(key, str) else None
     if spec is None:
         raise ValueError(f"{key!r} is not a config key the engine reads.")
+    if spec.type in ("float", "list[float]"):
+        items = value if isinstance(value, list) else [value]
+        hexed = [v for v in items if isinstance(v, str) and _HEX_TEXT.match(v)]
+        if hexed:
+            raise ValueError(f"{key} = {hexed[0]!r} is hexadecimal text, refused for a key that "
+                             f"is not an integer. Give the number in decimal.")
     issue = _type_issue(key, spec, value)
     if issue is not None and not (spec.type == "str" and issue.severity == "warning"):
         raise ValueError(f"{issue.message} {issue.action}")
@@ -997,6 +1094,11 @@ def read_value(key: str, text: str) -> Any:
     if not isinstance(text, str):
         raise ValueError(f"the value of {key} must be given as text, not "
                          f"{type(text).__name__}.")
+    spec = schema().get(key) if isinstance(key, str) else None
+    if spec is not None and spec.type in ("float", "list[float]") and \
+            re.search(r"(?<![\w.])[+-]?0[xX]", text):
+        raise ValueError(f"the text {text!r} given for {key} is hexadecimal, refused for a key "
+                         f"that is not an integer. Give the number in decimal.")
     yaml, loader, _ = _yaml()
     try:
         value = yaml.load(text, Loader=loader)

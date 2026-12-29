@@ -20,7 +20,18 @@ What is checked:
    rule, the same rule ``with_edits`` applies;
 5. ``ptm.config.read_value`` / ``engine_value`` convert as the engine reads;
 6. ``Setup.script()`` of an edited setup, run in a fresh interpreter, writes
-   the same bytes.
+   the same bytes;
+7. after an edit that can change temperatures, the header claims nothing as
+   tested: the spin-up and albedo lines (and a model type's lead-in line) are
+   rewritten from the edited config, and any other line that claims a test
+   is withdrawn; the review gives one warning listing those edits, and none
+   for the keys of the exempt table;
+8. locked as well: every key that sets the spin-up (an explicit set, checked
+   against the docs), keys that would replace the body, the start or the
+   mesh, radiation and its view factors, the GPU solver options, and the
+   lead-in keys a preset writes; thermal_m and thermal_b may be raised only;
+9. a placeholder value says what it means; hexadecimal text is refused for a
+   number key that is not an integer.
 
 Run directly (no pytest needed)::
 
@@ -30,8 +41,10 @@ Run directly (no pytest needed)::
 from __future__ import annotations
 
 import dataclasses
+import fnmatch
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -112,20 +125,29 @@ def test_plain_edit_marked_and_recorded():
     assert config._scalar(SPECS[out_key].default) in rows[out_key][2]
     assert [k for k, *_ in edited.changed] == [k for k in SPECS if k in rows], "engine order"
     unedited = {k: r for k, r in rows.items() if k not in (key, out_key)}
-    assert unedited == {k: (v, s, r) for k, v, s, r in setup.changed if k != key}
+    before_rows = {k: (v, s, r) for k, v, s, r in setup.changed if k != key}
+    assert unedited.keys() == before_rows.keys()
+    for k, (v, s, r) in unedited.items():
+        # The spin-up length's reason is marked NOT TESTED, with the preset's reason kept
+        if k == "thermal.equilibration_orbits":
+            assert r.startswith("NOT TESTED") and r.endswith(before_rows[k][2]), r
+            assert (v, s) == before_rows[k][:2]
+        else:
+            assert (v, s, r) == before_rows[k], k
     # Recorded in the config text itself
     text = edited.dumps()
-    assert text.startswith("".join(f"# {line}\n".replace(" \n", "\n")
-                                   for line in setup.header.splitlines()))
+    title = setup.header.splitlines()[0]
+    assert text.startswith(f"# {title}\n") and "NOT TESTED" in edited.header
     assert f"#   {key}: {config._scalar(not before)}" in text
     assert f"#   {out_key}: thermal" in text
     assert presets.ADVANCED_SOURCE in edited.header
     assert edited.edits == {k: v for k, v in sorted({key: not before, out_key: "thermal"}.items(),
                                                      key=lambda kv: list(SPECS).index(kv[0]))}
     assert edited.preset is setup and setup.edits == {} and setup.preset is None
-    # A warning for the edit that can change temperatures, none for the output key
-    warned = [i.key for i in edited.issues if "edited away from the preset" in i.message]
-    assert warned == [key], edited.issues
+    # One warning, naming the edit that can change temperatures and not the output key
+    warned = [i for i in edited.issues if "not checked" in i.message.lower()]
+    assert len(warned) == 1 and key in warned[0].message, edited.issues
+    assert out_key not in warned[0].message, warned[0].message
     assert not [i for i in edited.issues if i.severity == "error"], edited.issues
 
 
@@ -256,7 +278,7 @@ def test_raise_only_keys():
     # The same rule for a raise-only key that is not a view-factor key
     setup = base()
     plain = next(s.key for s in setup.key_states() if s.editable and SPECS[s.key].type == "int"
-                 and s.key not in config._LONG_LONG_KEYS)
+                 and s.key not in config._LONG_LONG_KEYS and s.minimum is None)
     saved_keys = presets.RAISE_ONLY_KEYS
     presets.RAISE_ONLY_KEYS = (plain,)
     try:
@@ -291,7 +313,7 @@ def test_key_states():
             assert s.value is SPECS[s.key].default or s.value == SPECS[s.key].default
         assert s.editable == (s.locked == ""), s
         if s.key in config.VF_METHOD_KEYS and s.key not in config.VF_KEYS_ALLOWED_ABOVE_DEFAULT:
-            assert s.locked == config.VF_NOT_OFFERED
+            assert config.VF_NOT_OFFERED in s.locked, s
         if presets._is_spinup_key(s.key):
             assert s.locked.startswith("set from the accuracy criterion"), s
             # A spin-up key the preset leaves at its default says the ladder holds it there
@@ -361,6 +383,292 @@ def test_script_round_trip_with_edits():
     assert "with_edits" not in setup.script()
 
 
+# --- round 2 (Fermi review of d5dd2f5) -----------------------------------------------
+
+# Words a header line uses to claim that something was measured for this config. A line
+# that holds one must also say NOT TESTED once a key that can change temperatures is edited.
+CLAIM = re.compile(r"\b(measured|checked|tested|settles?|settled|verified|validated|matched)\b",
+                   re.IGNORECASE)
+
+
+def _preset_part(header: str) -> list:
+    """Header lines before the list of Advanced edits."""
+    lines = header.splitlines()
+    cut = next((i for i, line in enumerate(lines) if line.startswith("Advanced edits")),
+               len(lines))
+    return lines[:cut]
+
+
+def _claims(header: str) -> list:
+    """Lines of the preset's part of a header that claim a test without saying NOT TESTED."""
+    return [line for line in _preset_part(header)
+            if CLAIM.search(line) and "NOT TESTED" not in line]
+
+
+def test_header_never_claims_tested_after_a_tested_edit():
+    """F1: the spin-up and albedo lines are rewritten from the edited config, never appended to."""
+    setup = base()
+    assert _claims(setup.header), "the preset's header states what was measured"
+    accuracy = presets.DEFAULT_SPINUP_ACCURACY_K
+    n = setup.config["thermal"]["equilibration_orbits"]
+    for edits in ({"thermophysical.incidence_angle_albedo": True},
+                  {"thermophysical.albedo_override": 0.2},
+                  {"thermophysical.emissivity_override": 0.9},
+                  {"thermal.use_gpu": True},
+                  {"thermal.lateral_conduction": True, "output.write_raw_stats": True}):
+        edited = setup.with_edits(edits)
+        part = _preset_part(edited.header)
+        assert not _claims(edited.header), (edits, _claims(edited.header))
+        assert part[0] == _preset_part(setup.header)[0], "the title line stays"
+        spin = [line for line in part if line.startswith("Spin-up")]
+        assert len(spin) == 1, (edits, part)
+        assert "NOT TESTED" in spin[0] and f"{accuracy:g} K accuracy criterion does not apply" \
+            in spin[0], spin
+        assert presets._length_text(setup.body, n) in spin[0], spin                # noqa: SLF001
+        warned = [k for k in edits if not k.startswith("output.")]
+        assert all(k in spin[0] for k in warned) and "output." not in spin[0], spin
+        # Rewritten, not appended: no line of the preset's spin-up statement is left
+        for line in _preset_part(setup.header)[1:]:
+            if line.startswith(("Spin-up", presets._SPINUP_SCOPE[:20])):           # noqa: SLF001
+                assert line not in part, (edits, line)
+        # The written config carries the same header
+        assert not _claims("\n".join(line[2:] for line in edited.dumps().splitlines()
+                                     if line.startswith("# ")))
+        # The spin-up reason in the review says NOT TESTED too
+        reason = next(r for k, _, _, r in edited.changed if k == "thermal.equilibration_orbits")
+        assert reason.startswith("NOT TESTED"), reason
+        albedo = [line for line in part if line.startswith("Albedo")]
+        assert len(albedo) == 1, part
+        if any(k in presets._ALBEDO_KEYS for k in edits):                            # noqa: SLF001
+            assert "NOT TESTED" in albedo[0] and all(k in albedo[0] for k in edits), albedo
+            assert not albedo[0].startswith("Albedo law:"), albedo
+        else:
+            assert albedo[0] in _preset_part(setup.header), "an albedo line not edited stays"
+    # An edit that cannot change temperatures leaves the preset's statements as they are
+    out_only = setup.with_edits({"output.write_raw_stats": True})
+    assert _preset_part(out_only.header) == setup.header.splitlines()
+    reason = next(r for k, _, _, r in out_only.changed if k == "thermal.equilibration_orbits")
+    assert reason == next(r for k, _, _, r in setup.changed if k == "thermal.equilibration_orbits")
+
+
+def test_header_safety_net_and_lead_in_line():
+    """A header line of a model type (terrain's lead-in) is rewritten or withdrawn, never kept."""
+    setup = base()
+    lead = ("The run starts 6.0 days before your window so the spin-up settles into the output "
+            "step; those 6.0 days are computed but not delivered (shown only on request).")
+    other = "A future statement: the cadence was checked on three bodies."
+    keyed = "View factors: at most 12,800 partners per face (thermal.lateral_activation_c)."
+    planted = dataclasses.replace(setup, header="\n".join([setup.header, lead, other, keyed]))
+    edited = planted.with_edits({"thermal.lateral_activation_c": 3.0})
+    part = _preset_part(edited.header)
+    assert not _claims(edited.header), _claims(edited.header)
+    lead_lines = [line for line in part if line.startswith("The run starts")]
+    assert len(lead_lines) == 1 and "NOT TESTED" in lead_lines[0], part
+    assert "6.0 days" in lead_lines[0] and "not delivered" in lead_lines[0], lead_lines
+    assert other not in part and keyed not in part, part
+    assert any("withdrawn" in line and "NOT TESTED" in line for line in part), part
+    assert any("thermal.lateral_activation_c" in line and "withdrawn" in line for line in part)
+
+
+def test_spinup_lock_set_covers_every_spinup_doc():
+    """F2: the spin-up keys are an explicit set, and every key whose doc names the spin-up is in it
+    or allowed with a reason."""
+    for key in presets._SPINUP_KEYS:                                                  # noqa: SLF001
+        assert key in SPECS, f"{key} is not an engine key"
+    doc = re.compile(r"spin-?up|equilibrat|seed|warm.start", re.IGNORECASE)
+    allowed = presets._SPINUP_ALLOWED                                                 # noqa: SLF001
+    for key, spec in SPECS.items():
+        if doc.search(spec.doc) or doc.search(key):
+            assert presets._is_spinup_key(key) or key in allowed, key                 # noqa: SLF001
+    for key, why in allowed.items():
+        assert key in SPECS and why.strip() and not presets._is_spinup_key(key), key  # noqa: SLF001
+    setup = base()
+    for key in ("thermal.initial_state_file", "thermal.eq_extrapolation.method",
+                "thermal.eq_extrapolation.tol_K", "thermal.analytic_seed_cycles",
+                "thermal.eq_indirect_source", "thermal.eq_indirect_flux_file",
+                "thermal.state_restore_allow_mismatch", "thermal.spinup_seed",
+                "thermal.seed_window", "thermal.equilibration_target_K"):
+        refused(setup, {key: a_value_other_than_default(key)}, "set from the accuracy criterion")
+
+
+def test_form_lock_bypasses_refused():
+    """F3: keys that would replace the body, the start or the mesh the form chose are locked."""
+    setup = base()
+    generic = [k for k in SPECS if k.startswith("generic_body.")]
+    assert generic
+    for key in generic:
+        msg = refused(setup, {key: a_value_other_than_default(key)}, "cannot be edited")
+        assert setup.body in msg, msg
+    for key, value in (("generic_body.name", "Ceres"), ("generic_body.config_file", "x.yaml"),
+                       ("generic_body.orbit.semi_major_axis_au", 2.7),
+                       ("generic_body.spin.period_hours", 9.0)):
+        refused(setup, {key: value}, "would replace")
+    refused(setup, {"simulation.start_time_offset_seconds": -86400.0}, "chosen in the setup form")
+    for key in ("mesh.import_file", "mesh.use_topographic", "mesh.topo_directory",
+                "mesh.latitude_override", "mesh.longitude_override", "mesh.scale_factor",
+                "mesh.occluder_file"):
+        refused(setup, {key: a_value_other_than_default(key)}, "the mesh is chosen")
+
+
+def test_radiation_and_view_factors_are_the_model_types():
+    """F4: radiation.enabled and view_factor_file are set by the model type; no edit turns on a
+    view-factor build the setup did not plan (no partner-cap check on this base)."""
+    setup = base()
+    refused(setup, {"radiation.enabled": True}, "set by the model type")
+    refused(setup, {"radiation.view_factor_file": "vf.bin"}, "set by the model type")
+    reason = next(r for k, _, _, r in setup.changed if k == "radiation.enabled")
+    state = next(s for s in setup.key_states() if s.key == "radiation.enabled")
+    assert reason in state.locked, state.locked
+
+
+def test_one_warning_listing_the_edits():
+    """F7/Q2: one warning per review lists every edit that can change temperatures; the keys of
+    the exempt table (with a reason each) are not listed; a key not in the table is."""
+    table = presets._NO_TEMPERATURE_EFFECT                                            # noqa: SLF001
+    for pattern, why in table.items():
+        assert why.strip(), pattern
+        assert any(fnmatch.fnmatchcase(k, pattern) for k in SPECS), f"stale pattern {pattern}"
+    for key in [k for k in SPECS if k.startswith("thermal.ice_stability.")] + [
+            "thermal.compute_ice_stability", "thermal.final_state_file",
+            "thermal.indirect_mean_out_file", "radiation.verbose", "illumination.cadence_advisor",
+            "thermal.gpu_device_ids", "thermal.gpu_inter_batch_pause_ms",
+            "illumination.bvh_cache_file", "flux_cubes.enabled", "shadow_depth.enabled",
+            "output.write_raw_stats", "thermal.compute_statistics", "thermal.integration_days"]:
+        assert presets._exempt(key), key                                              # noqa: SLF001
+    setup = base()
+    warned = ["thermal.lateral_conduction", "thermophysical.emissivity_override"]
+    exempt = ["output.write_raw_stats", "thermal.compute_ice_stability", "radiation.verbose"]
+    edited = setup.with_edits({"thermal.lateral_conduction": True,
+                               "thermophysical.emissivity_override": 0.9,
+                               "output.write_raw_stats": True,
+                               "thermal.compute_ice_stability": True,
+                               "radiation.verbose": True})
+    notes = [i for i in edited.issues if "not checked" in i.message.lower()]
+    assert len(notes) == 1 and notes[0].severity == "warning", edited.issues
+    assert all(k in notes[0].message for k in warned), notes[0].message
+    assert not any(k in notes[0].message for k in exempt), notes[0].message
+    assert not [i for i in edited.issues if "edited away" in i.message]
+    # Only exempt edits: no warning
+    quiet = setup.with_edits({k: True for k in exempt})
+    assert not [i for i in quiet.issues if "not checked" in i.message.lower()], quiet.issues
+
+
+def test_gpu_edit_warns_and_precision_keys_locked():
+    """Q4: use_gpu may be edited (GPU admission decides at launch) with the CPU-ladder warning;
+    the GPU solver options stay at their defaults."""
+    setup = base()
+    edited = setup.with_edits({"thermal.use_gpu": "true"}, text=True)
+    note = next(i for i in edited.issues if "not checked" in i.message.lower())
+    assert "measured on the CPU" in note.message, note.message
+    for key in ("thermal.gpu_column_precision", "thermal.gpu_flux_forcing",
+                "thermal.gpu_rethermal"):
+        refused(setup, {key: "other"}, "engine default")
+
+
+def test_depth_grid_raise_only():
+    """F5: thermal_m and thermal_b may be raised from the engine default, never lowered."""
+    setup = base()
+    for key in ("thermal.thermal_m", "thermal.thermal_b"):
+        default = SPECS[key].default
+        state = next(s for s in setup.key_states() if s.key == key)
+        assert state.editable and state.minimum == default, state
+        refused(setup, {key: default - 1}, "never lowered")
+        assert setup.with_edits({key: default + 5}).edits == {key: default + 5}
+    for bad in (0, -3):
+        refused(setup, {"thermal.thermal_b": bad}, "never lowered")
+
+
+def test_placeholder_meanings():
+    """F6: a placeholder value is shown with what it means, from the docs."""
+    meaning = config.placeholder_meaning
+    assert meaning("thermal.geothermal_heat_flow", -1.0) == "the body's value"
+    assert meaning("thermal.geothermal_heat_flow", 0.0) == "the body's value"
+    assert meaning("thermal.geothermal_heat_flow", 0.02) == ""
+    assert meaning("thermophysical.albedo_override", -1.0) == "the body's value"
+    assert meaning("thermophysical.albedo_override", 0.0) == ""
+    assert meaning("thermophysical.emissivity_override", 0.0) == "the body's value"
+    assert meaning("output.format", "binary") == ""
+    # Every number key with a negative default has a stated meaning or a reason it has none
+    for key, spec in SPECS.items():
+        d = spec.default
+        if isinstance(d, (int, float)) and not isinstance(d, bool) and d < 0:
+            assert key in config.PLACEHOLDERS or key in config.PLACEHOLDERS_NONE, key
+    # Each meaning is pinned to the engine's own words
+    header = "\n".join(re.sub(r"^\s*(//+|\*)\s?", "", line) for line in
+                       (REPO_ROOT / "src" / "cpp" / "tools" / "config_parser.h").read_text()
+                       .splitlines())
+    for key, (_, text, evidence) in config.PLACEHOLDERS.items():
+        assert text and evidence in " ".join((SPECS[key].doc + " " + header).split()), key
+    for key, why in config.PLACEHOLDERS_NONE.items():
+        assert why.strip() and key not in config.PLACEHOLDERS, key
+    state = next(s for s in base().key_states() if s.key == "thermal.geothermal_heat_flow")
+    assert state.meaning == "the body's value", state
+
+
+def test_hex_refused_for_float_keys():
+    """F10: hexadecimal text for a number key that is not an integer is refused."""
+    float_key = "thermal.geothermal_heat_flow"
+    for text in ("0x10", "-0x1A", "0x1p3", "0X1.8p1"):
+        try:
+            config.read_value(float_key, text)
+        except ValueError as exc:
+            assert "hexadecimal" in str(exc), str(exc)
+            continue
+        raise AssertionError(f"accepted {text}")
+    assert config.read_value(float_key, "16") == 16.0
+    assert config.read_value("thermal.thermal_m", "0x10") == 16, "an integer key reads hex"
+
+
+def test_max_neighbors_lock_text():
+    """F11: without a setup that raises it, max_neighbors says so."""
+    key = "radiation.max_neighbors"
+    saved = config.VF_KEYS_ALLOWED_ABOVE_DEFAULT
+    config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = ()
+    try:
+        state = next(s for s in base().key_states() if s.key == key)
+        assert not state.editable and "raised by the terrain setup; not editable here" in \
+            state.locked, state
+    finally:
+        config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = saved
+
+
+def test_lead_in_keys_locked_when_the_preset_writes_them():
+    """P7: the lead-in and statistics-window keys a preset writes are locked; not written, the
+    statistics window may be edited (it changes no temperature)."""
+    setup = base()
+    lead = {"simulation.start_time_offset_seconds": -518400.0,
+            "thermal.integration_offset_steps": 144, "thermal.integration_steps": 709}
+    cfg = {s: dict(v) for s, v in setup.config.items()}
+    rows = list(setup.changed)
+    for key, value in lead.items():
+        section, leaf = key.split(".", 1)
+        cfg.setdefault(section, {})[leaf] = value
+        rows.append((key, value, "preset", "lead-in reason (measured)"))
+    rows.sort(key=lambda row: list(SPECS).index(row[0]))
+    planted = dataclasses.replace(setup, config=cfg, changed=rows)
+    for key, value in lead.items():
+        refused(planted, {key: value + 1}, "cannot be edited")
+    refused(planted, {"thermal.integration_steps": 10}, "lead-in")
+    # A tested edit marks the lead-in reasons NOT TESTED as well
+    edited = planted.with_edits({"thermophysical.emissivity_override": 0.9})
+    for key in ("thermal.integration_offset_steps", "simulation.start_time_offset_seconds"):
+        reason = next(r for k, _, _, r in edited.changed if k == key)
+        assert reason.startswith("NOT TESTED"), reason
+    # Not written by the preset: the statistics window is free and warns about nothing
+    free = setup.with_edits({"thermal.integration_steps": 10})
+    assert not [i for i in free.issues if "not checked" in i.message.lower()]
+
+
+def test_model_type_place():
+    """PTM-1394: a model type says whether it is put at a place on the body (build's where)."""
+    for mt in presets.model_types():
+        place = mt.place()
+        if mt.id == presets.GLOBAL_BODY:
+            assert place is None
+        else:
+            assert place and place["syntax"] and place["text"], (mt.id, place)
+
+
 TESTS = [
     test_plain_edit_marked_and_recorded,
     test_preset_warnings_kept_and_equal_edit_dropped,
@@ -370,6 +678,19 @@ TESTS = [
     test_key_states,
     test_read_value_reads_as_the_engine,
     test_script_round_trip_with_edits,
+    test_header_never_claims_tested_after_a_tested_edit,
+    test_header_safety_net_and_lead_in_line,
+    test_spinup_lock_set_covers_every_spinup_doc,
+    test_form_lock_bypasses_refused,
+    test_radiation_and_view_factors_are_the_model_types,
+    test_one_warning_listing_the_edits,
+    test_gpu_edit_warns_and_precision_keys_locked,
+    test_depth_grid_raise_only,
+    test_placeholder_meanings,
+    test_hex_refused_for_float_keys,
+    test_max_neighbors_lock_text,
+    test_lead_in_keys_locked_when_the_preset_writes_them,
+    test_model_type_place,
 ]
 
 
