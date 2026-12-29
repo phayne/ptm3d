@@ -73,14 +73,15 @@ American usage (only `canceled` and `canceling` drop one), and `analyses` is the
 The configuration keys and their defaults are defined by the YAML parser of the model
 (`src/cpp/tools/config_parser.cpp`, with the struct defaults in `config_parser.h`). The Python
 package keeps a copy of that table in `src/python/ptm/engine_defaults.py`, and the two must
-agree.
+agree. `src/python/ptm/engine_schema.py` holds each key's type, the comment beside its field in
+`config_parser.h`, and the units that comment states, for `ptm.config.schema()`.
 
-If you add a key, remove a key, or change a default, regenerate the table and commit the
-result.
+If you add a key, remove a key, change a default, or edit the comment of a field, regenerate
+both files and commit the result.
 
 ```bash
 python3 -m ptm.engine_config --regenerate
-git add src/python/ptm/engine_defaults.py
+git add src/python/ptm/engine_defaults.py src/python/ptm/engine_schema.py
 ```
 
 A change to an existing default needs particular care. No YAML file changes, no key is added
