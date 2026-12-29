@@ -31,7 +31,13 @@ What is checked:
    mesh, radiation and its view factors, the GPU solver options, and the
    lead-in keys a preset writes; thermal_m and thermal_b may be raised only;
 9. a placeholder value says what it means; hexadecimal text is refused for a
-   number key that is not an integer.
+   number key that is not an integer;
+10. refused as well: a value outside a physical range (an albedo of 1 or more,
+    an emissivity above 1, thermal_n of 0 or less) and a text value the engine
+    does not read for a key with a fixed set of values (pinned to the engine
+    source); a doc-based exemption fails if its doc words change; a
+    max_neighbors raise is warned about with the note that it changes nothing
+    when the cap is not limiting.
 
 Run directly (no pytest needed)::
 
@@ -103,9 +109,8 @@ def _plain_key(setup):
 def test_plain_edit_marked_and_recorded():
     setup = base()
     key, before, source, reason = _plain_key(setup)
-    out_key = next(k for k in SPECS if k.startswith("output.") and SPECS[k].type == "str"
-                   and next(s for s in setup.key_states() if s.key == k).editable
-                   and SPECS[k].default)
+    out_key = "output.vtk_mode"                         # engine default "both"
+    assert next(s for s in setup.key_states() if s.key == out_key).editable
     edited = setup.with_edits({key: not before, out_key: "thermal"})
     # Written in the config, and the rest of the config unchanged
     section, leaf = key.split(".", 1)
@@ -686,7 +691,131 @@ def test_model_type_place():
             assert place and place["syntax"] and place["text"], (mt.id, place)
 
 
+def test_physical_range_refused():
+    """An override outside the range its quantity has is refused (the engine applies any value
+    past the placeholder); thermal_n, a growth factor 1 + 1/n, must be positive."""
+    setup = base()
+    for key, bad, why in (("thermophysical.albedo_override", 1.0, "below 1"),
+                          ("thermophysical.albedo_override", 1.5, "below 1"),
+                          ("thermophysical.emissivity_override", 1.0001, "at most 1"),
+                          ("thermophysical.emissivity_override", 7.0, "at most 1"),
+                          ("thermal.thermal_n", 0, "positive"),
+                          ("thermal.thermal_n", -2, "positive")):
+        assert key in config.PHYSICAL_RANGES, key
+        message = refused(setup, {key: bad}, why)
+        assert key in message, message
+        refused(setup, {key: str(bad)}, why, text=True)
+    # Inside the range, and the placeholders, are accepted
+    for key, good in (("thermophysical.albedo_override", 0.0),
+                      ("thermophysical.albedo_override", 0.999),
+                      ("thermophysical.albedo_override", -1.0),
+                      ("thermophysical.emissivity_override", 1.0),
+                      ("thermophysical.emissivity_override", 0.5),
+                      ("thermophysical.emissivity_override", -1.0),
+                      ("thermal.thermal_n", 1), ("thermal.thermal_n", 40)):
+        edited = setup.with_edits({key: good})
+        assert _same_value(edited, key, good), (key, good)
+    # Only numbers are judged (a bool or text is the type check's to refuse)
+    assert config.range_refusal("thermal.thermal_n", False) == ""
+    assert config.range_refusal("thermophysical.albedo_override", "2") == ""
+    assert config.range_refusal("thermal.thermal_m", 0) == "", "no range for this key"
+    # Each range cites the engine words it rests on
+    sim = (REPO_ROOT / "src" / "cpp" / "main" / "ptm_thermal_sim.cpp").read_text()
+    model = (REPO_ROOT / "src" / "cpp" / "thermal" / "thermal_model.cpp").read_text()
+    assert "if (tp.albedo_override >= 0.0) {" in sim and \
+        "planet.albedo = tp.albedo_override;" in sim
+    assert "if (tp.emissivity_override > 0.0) {" in sim and \
+        "planet.emissivity = tp.emissivity_override;" in sim
+    assert "current_dz * (1.0 + 1.0/n)" in model
+
+
+def _same_value(setup, key, value):
+    section, leaf = key.split(".", 1)
+    got = setup.config.get(section, {}).get(leaf, SPECS[key].default)
+    return got == value
+
+
+def test_unknown_choice_refused():
+    """A text key the engine reads as one of a fixed set refuses any other value at review,
+    with the allowed values; the set is pinned to the engine source that reads it."""
+    setup = base()
+    states = {s.key: s for s in setup.key_states()}
+    message = refused(setup, {"thermophysical.conductivity_model": "foo"}, "not one of")
+    assert "hayne2017" in message and "martinez2021" in message, message
+    refused(setup, {"thermophysical.conductivity_model": "foo"}, "not one of", text=True)
+    for key, (values, fold, source) in config.ENGINE_CHOICES.items():
+        assert key in SPECS and SPECS[key].type == "str", key
+        assert fold in ("exact", "lower", "squash"), (key, fold)
+        text = (REPO_ROOT / source).read_text()
+        for value in values:
+            if value:
+                assert f'"{value}"' in text, (key, value, source)
+        default = SPECS[key].default
+        assert config.choice_refusal(key, default) == "", (key, default)
+        for value in values:
+            assert config.choice_refusal(key, value) == "", (key, value)
+        assert config.choice_refusal(key, "no_such_value") != "", key
+        if states[key].editable:
+            refused(setup, {key: "no_such_value"}, "not one of")
+    # The engine's own folding: case for the lowered keys; case, '_', '-' and spaces for the
+    # conductivity law (parseConductivityModel); exact match elsewhere
+    assert config.choice_refusal("thermophysical.conductivity_model", "Martinez-2021") == ""
+    assert config.choice_refusal("thermophysical.albedo_model", "Hapke") == ""
+    assert config.choice_refusal("gpu.placement_policy", "SHARED") == ""
+    assert config.choice_refusal("output.format", "VTK") != ""
+    assert config.choice_refusal("thermophysical.albedo_model", "lambert") != ""
+    edited = setup.with_edits({"thermophysical.conductivity_model": "martinez2021"})
+    assert edited.config["thermophysical"]["conductivity_model"] == "martinez2021"
+    # Every editable text key is a fixed set here or free text (a path or a name)
+    free = re.compile(r"(_file|_directory|_dir|_map|series_output|location_data)$")
+    for key, state in states.items():
+        if state.editable and SPECS[key].type == "str":
+            assert key in config.ENGINE_CHOICES or free.search(key), key
+
+
+def test_exempt_doc_words():
+    """An exemption that rests on a key's doc fails loudly if that doc changes: albedo_hapke_w
+    is exempt because its doc says it is logged only."""
+    words = {"thermophysical.albedo_hapke_w": "logged only",
+             "advanced.default_visible_albedo": "not read by the engine",
+             "thermal.checkpoint_lookahead_steps": "not exported or included in statistics",
+             "thermal.checkpoint_every_output_steps": "Not implemented"}
+    for pattern, why in presets._NO_TEMPERATURE_EFFECT.items():                      # noqa: SLF001
+        if "(its doc)" in why:
+            assert pattern in words, f"doc-based exemption {pattern} has no pinned doc words"
+    for key, text in words.items():
+        assert presets._exempt(key), key                                               # noqa: SLF001
+        assert text in " ".join(SPECS[key].doc.split()), (key, SPECS[key].doc)
+    assert presets._NO_TEMPERATURE_EFFECT["thermophysical.albedo_hapke_w"] == \
+        "logged only (its doc)"                                                        # noqa: SLF001
+
+
+def test_max_neighbors_raise_warning_text():
+    """A raise of max_neighbors is warned about, and the warning says it changes nothing when
+    the cap is not limiting."""
+    key = "radiation.max_neighbors"
+    saved = config.VF_KEYS_ALLOWED_ABOVE_DEFAULT
+    config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = (key,)
+    try:
+        setup = base()
+        raised = setup.with_edits({key: SPECS[key].default + 1})
+        note = next(i for i in raised.issues if "not checked" in i.message.lower())
+        assert key in note.message and presets.MAX_NEIGHBORS_RAISE_NOTE in note.message, \
+            note.message
+        assert presets.MAX_NEIGHBORS_RAISE_NOTE == (
+            "no change if the cap is not limiting (see the partner-cap check)")
+        other = setup.with_edits({"thermophysical.emissivity_override": 0.9})
+        note = next(i for i in other.issues if "not checked" in i.message.lower())
+        assert presets.MAX_NEIGHBORS_RAISE_NOTE not in note.message, note.message
+    finally:
+        config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = saved
+
+
 TESTS = [
+    test_physical_range_refused,
+    test_unknown_choice_refused,
+    test_exempt_doc_words,
+    test_max_neighbors_raise_warning_text,
     test_plain_edit_marked_and_recorded,
     test_preset_warnings_kept_and_equal_edit_dropped,
     test_refused_keys,

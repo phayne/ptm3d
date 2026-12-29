@@ -549,6 +549,9 @@ _GPU_LOCK = "a GPU solver option, held at its engine default by the setups"
 # The partner limit of a view-factor build, before a setup may raise it.
 _MAX_NEIGHBORS_LOCK = ("raised by the terrain setup; not editable here ("
                        + config.VF_NOT_OFFERED + ")")
+#: Said of a max_neighbors raise in the review's one warning: a raise is warned about (the
+#: only reason to raise the cap is that it may be limiting), and changes nothing otherwise.
+MAX_NEIGHBORS_RAISE_NOTE = "no change if the cap is not limiting (see the partner-cap check)"
 # Depth-grid keys an edit may make finer or deeper than the engine default, never coarser
 # or shallower: m layers per skin depth, the bottom at b skin depths (config_parser.h).
 _RAISE_FROM_DEFAULT = ("thermal.thermal_m", "thermal.thermal_b")
@@ -844,7 +847,9 @@ class Setup:
         may not be edited (:meth:`key_states`: a key the form chooses, the
         output folder, a spin-up key, a view-factor method key) or the value
         is below the smallest one allowed (a key that may be raised, never
-        lowered). An edit equal to the value the setup already has changes
+        lowered), is not one of the values the engine reads for a text key
+        (:data:`ptm.config.ENGINE_CHOICES`), or is outside a physical range
+        (:data:`ptm.config.PHYSICAL_RANGES`, e.g. an albedo of 1). An edit equal to the value the setup already has changes
         nothing and is dropped.
 
         Every edited key is in :attr:`changed` with source
@@ -907,6 +912,9 @@ class Setup:
                 value = (config.read_value if text else config.engine_value)(key, edits[key])
             except ValueError as exc:
                 raise PresetError(f"{key}: {exc}") from None
+            refusal = config.choice_refusal(key, value) or config.range_refusal(key, value)
+            if refusal:
+                raise PresetError(refusal)
             if floor is not None and value < floor:
                 why = rows[key][2] if key in rows else (
                     f"{key} is a view-factor key; {config.VF_NOT_OFFERED} below its engine "
@@ -963,6 +971,7 @@ class Setup:
         if warned:
             gpu = [k for k in warned if k.endswith(".use_gpu")]
             albedo = [k for k in warned if k in _ALBEDO_KEYS]
+            cap = [k for k in warned if k == "radiation.max_neighbors"]
             issues.append(config.Issue(
                 ", ".join(warned), "warning",
                 f"Not checked: {len(warned)} Advanced edit(s) can change the temperatures: "
@@ -973,6 +982,7 @@ class Setup:
                 + (f"; {', '.join(albedo)} changes the albedo law the ladders were measured "
                    f"with, which changes surface temperatures and how long they take to settle"
                    if albedo else "")
+                + (f"; {cap[0]}: {MAX_NEIGHBORS_RAISE_NOTE}" if cap else "")
                 + ". The config's header says NOT TESTED.",
                 "Check the spin-up for these edits (a run with a longer spin-up should not "
                 "differ by more than the criterion), or undo them."))

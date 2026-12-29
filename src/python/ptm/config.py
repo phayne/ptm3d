@@ -18,7 +18,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import engine_defaults, engine_schema
 
@@ -998,6 +998,129 @@ def placeholder_meaning(key: str, value: Any) -> str:
     if entry is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return ""
     return entry[1] if _PLACEHOLDER_TESTS[entry[0]](value) else ""
+
+
+#: Number keys whose value has a physical range the engine does not check, beyond the
+#: placeholder that keeps the body's value: key -> (test of a refused value, the range).
+#: The overrides are applied as given past the placeholder (ptm_thermal_sim.cpp, the
+#: "Scalar property overrides" block: albedo_override >= 0, emissivity_override > 0).
+#: thermal_n is the layer growth factor 1 + 1/n (thermal_model.cpp, generateStableGrid),
+#: unused under the adaptive grid the engine builds, and meaningless at n <= 0.
+PHYSICAL_RANGES: Dict[str, Tuple[Callable[[float], bool], str]] = {
+    "thermophysical.albedo_override": (
+        lambda v: v >= 1.0, "a Bond albedo must be below 1 (at 1 no sunlight is absorbed); "
+                            "a negative value keeps the body's value"),
+    "thermophysical.emissivity_override": (
+        lambda v: v > 1.0, "an emissivity is at most 1; 0 or less keeps the body's value"),
+    "thermal.thermal_n": (
+        lambda v: v <= 0, "the layer growth factor 1 + 1/n needs a positive n (the engine's "
+                          "adaptive depth grid does not read it)"),
+}
+
+#: Text keys the engine reads as one of a fixed set of values, from the code that reads
+#: each: key -> (values, how the engine folds the text before comparing, source file).
+#: Any other value stops the run (most keys) or is read as the default without a message
+#: (albedo_model: only "hapke" switches the law; coupling_select_mode: the config value is
+#: not checked, and any value but "physics" selects like "legacy"). Folding: "exact";
+#: "lower" (case ignored); "squash" (case, '_', '-' and spaces ignored).
+ENGINE_CHOICES: Dict[str, Tuple[Tuple[str, ...], str, str]] = {
+    # config_parser.cpp, ConfigParser::validate (lateral_conduction) and the output checks
+    "thermal.lateral_scheme": (("monolithic", "balanced"), "exact",
+                               "src/cpp/tools/config_parser.cpp"),
+    "output.format": (("binary", "vtk"), "exact", "src/cpp/tools/config_parser.cpp"),
+    "output.vtk_mode": (("thermal", "complete", "both"), "exact",
+                        "src/cpp/tools/config_parser.cpp"),
+    # config_parser.cpp, loadFromYAML: lowercased, and "hapke" is the one value read
+    "thermophysical.albedo_model": (("", "hapke"), "lower", "src/cpp/tools/config_parser.cpp"),
+    # parseConductivityModel
+    "thermophysical.conductivity_model": (
+        ("", "hayne2017", "hayne", "default", "martinez2021", "martinez",
+         "martinezsiegler2021"), "squash", "src/cpp/thermal/conductivity_model.h"),
+    # ptm_thermal_sim.cpp: the column-step, ice-criterion, coupling, exchange and GPU checks
+    "thermal.column_step": (("legacy", "midpoint"), "exact", "src/cpp/main/ptm_thermal_sim.cpp"),
+    "thermal.ice_stability.criterion": (("retention", "flux"), "exact",
+                                        "src/cpp/main/ptm_thermal_sim.cpp"),
+    "radiation.exchange_selection": (("all", "shadow"), "exact",
+                                     "src/cpp/main/ptm_thermal_sim.cpp"),
+    "radiation.coupling_select_mode": (("physics", "legacy"), "exact",
+                                       "src/cpp/main/ptm_thermal_sim.cpp"),
+    "radiation.coupling_mode": (("bounded", "fixed", "legacy"), "exact",
+                                "src/cpp/main/ptm_thermal_sim.cpp"),
+    "gpu.placement_policy": (("auto", "shared", "disjoint"), "lower",
+                             "src/cpp/main/ptm_thermal_sim.cpp"),
+    "gpu.thin_margin_policy": (("refuse", "separate"), "lower",
+                               "src/cpp/main/ptm_thermal_sim.cpp"),
+    # ice_retention.cpp, parseIceInventory
+    "thermal.ice_stability.ice_inventory": (("pore_filling", "weight_fraction"), "exact",
+                                            "src/cpp/ice/ice_retention.cpp"),
+    # illumination_model.cpp: isKnownPrimaryPhaseFunction, setSolarDiskScheme,
+    # setSolarLimbDarkening
+    "illumination.primary_phase_function": (("auto", "lambert", "earth_empirical"), "exact",
+                                            "src/cpp/illumination/illumination_model.cpp"),
+    "illumination.solar_disk_scheme": (("legacy", "chord", "reference"), "exact",
+                                       "src/cpp/illumination/illumination_model.cpp"),
+    "illumination.solar_limb_darkening": (("none", "neckel_labs"), "exact",
+                                          "src/cpp/illumination/illumination_model.cpp"),
+}
+
+_FOLDS: Dict[str, Callable[[str], str]] = {
+    "exact": lambda s: s,
+    "lower": lambda s: s.lower(),
+    "squash": lambda s: re.sub(r"[_\- ]", "", s).lower(),
+}
+
+
+def range_refusal(key: str, value: Any) -> str:
+    """Why ``value`` is outside the physical range of ``key`` (:data:`PHYSICAL_RANGES`), or ``""``.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    value : object
+        The value as the engine reads it (:func:`engine_value`).
+
+    Returns
+    -------
+    str
+        The refusal, naming the key and the range; ``""`` when the value is
+        in range, not a number, or the key has no range here.
+    """
+    entry = PHYSICAL_RANGES.get(key)
+    if entry is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    outside, text = entry
+    return f"{key} = {value!r} is out of range: {text}." if outside(value) else ""
+
+
+def choice_refusal(key: str, value: Any) -> str:
+    """Why ``value`` is not one the engine accepts for ``key`` (:data:`ENGINE_CHOICES`), or ``""``.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    value : object
+        The value as the engine reads it (text for a text key).
+
+    Returns
+    -------
+    str
+        The refusal, naming the key and the values the engine reads; ``""``
+        for a value it accepts or a key without a fixed set.
+    """
+    entry = ENGINE_CHOICES.get(key)
+    if entry is None:
+        return ""
+    values, fold, source = entry
+    folded = _FOLDS[fold](str(value))
+    if folded in {_FOLDS[fold](v) for v in values}:
+        return ""
+    shown = ", ".join(repr(v) for v in values if v)
+    case = {"exact": "", "lower": " (case ignored)",
+            "squash": " (case, '_', '-' and spaces ignored)"}[fold]
+    return (f"{key} = {value!r} is not one of {shown}{case}, the values the engine reads "
+            f"({source.rsplit('/', 1)[-1]}).")
 
 
 # Hexadecimal text, which the engine reads for a number key as a number: refused in an edit

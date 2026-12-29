@@ -872,13 +872,14 @@ def test_input_relative_to_the_config_is_not_claimed_checked(tmp):
 # --- Advanced editor ----------------------------------------------------------------
 
 def _editable_output_key(kind="str"):
-    """An output key of the given type that an edit may set, with a value other than its default."""
+    """An output key of the given type that an edit may set, with a value other than its default
+    (a free-text key for "str": a key with a fixed set of values refuses any other)."""
     setup = presets.build(MT.id, body=BODY, window=WINDOW, choices={"resolution": LEVEL})
     for state in setup.key_states():
         spec = config.schema()[state.key]
         if state.editable and state.key.startswith("output.") and spec.type == kind \
-                and spec.has_default and (kind != "str" or spec.default):
-            return state.key, ("not_" + spec.default if kind == "str"
+                and spec.has_default and state.key not in config.ENGINE_CHOICES:
+            return state.key, ("not_" + (spec.default or "set") if kind == "str"
                                else str(not spec.default).lower())
     raise AssertionError(f"no editable output key of type {kind}")
 
@@ -1008,6 +1009,9 @@ def test_advanced_refusals_server_side(tmp):
             ({int_key: "abc"}, 422, "cannot read"),
             ({int_key: "010"}, 422, "octal"),
             ({int_key: 5}, 400, "text typed"),
+            ({"thermophysical.albedo_override": "1"}, 422, "below 1"),
+            ({"thermophysical.emissivity_override": "1.5"}, 422, "at most 1"),
+            ({"thermophysical.conductivity_model": "foo"}, 422, "not one of"),
         ]
         for edits, code, text in cases:
             for path in ("/api/setup/build", "/api/setup/submit"):
