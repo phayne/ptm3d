@@ -30,9 +30,10 @@ What is checked:
    plan's refusal and blocks Run; a file named relative to the config's
    folder is shown as not checked rather than with the temporary copy's
    answer; a launch that does not start is an error, not a silence;
-8. guard: the page and its server code hold no engine config key, no
-   preset value or reason, no preset name, and no edit rule or its text:
-   they all come from ``ptm``;
+8. guard: the page, its server code and the page's browser smoke test
+   (``workbench/tests/browser/smoke_newmodel.py``) hold no engine config
+   key, no preset value or reason, no preset name, and no edit rule or its
+   text: they all come from ``ptm``;
 9. the Advanced editor: every engine key with its state is
    :meth:`ptm.presets.Setup.key_states`; an edit (the text typed) is applied
    by :meth:`ptm.presets.Setup.with_edits` and appears in the YAML, the
@@ -93,6 +94,8 @@ WB = REPO_ROOT / "workbench" / "ptm_workbench"
 PAGE_FILES = (STATIC_DIR / "newmodel.html", STATIC_DIR / "newmodel.css",
               STATIC_DIR / "js" / "newmodel.js")
 SERVER_FILES = (WB / "newmodel.py", WB / "monitor" / "server.py", WB / "server.py")
+#: The page's browser smoke test, which reads what it expects from the API as the page does.
+BROWSER_TEST = (HERE.parent / "browser" / "smoke_newmodel.py",)
 
 # A setup that every check below builds: the first model type, its first body, the
 # first offered window that is not custom, and one choice that differs from the default.
@@ -706,7 +709,7 @@ def test_guard_no_engine_or_preset_literals(tmp):
     # A name the page's own API uses as a field (e.g. a window's length, which ptm.presets
     # returns under that name) is the API's, not a config key the page writes.
     leaves -= _api_names(tmp)
-    hits = scan(PAGE_FILES + SERVER_FILES[:1], dotted, leaves, numbers, texts)
+    hits = scan(PAGE_FILES + SERVER_FILES[:1] + BROWSER_TEST, dotted, leaves, numbers, texts)
     # The other server modules hold no engine key either
     hits += scan(SERVER_FILES[1:], dotted, set(), set(), set())
     assert not hits, "\n".join(f"{f}:{n}: {w}" for f, n, w in sorted(hits))
