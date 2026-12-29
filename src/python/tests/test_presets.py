@@ -3,14 +3,16 @@
 
 Every preset on every body and window is built and checked: the identity keys
 are written, ``ptm.config.validate`` finds nothing, no view-factor key, thermal
-time-step key or GPU run is written, and the spin-up comes only from the one
-table ``SPINUP``. The window lengths come from the engine's body table (the
+time-step key or GPU run is written, and the spin-up length is the only spin-up
+key, chosen from a measured ladder by the accuracy criterion with a 2x margin
+(refused outside the measured range). The tests run with a PLACEHOLDER ladder
+table defined here, never shipped; the shipped table is checked on its own. The window lengths come from the engine's body table (the
 Moon's seasonal year is the eclipse year the engine uses; Mercury and Europa
 have no seasonal window), and the output cadence is min(1 h, solar day / 96). The
 Moon and Europa presets differ from the shipped quickstarts only in the
-documented keys, each with a reason. Each albedo reason states what the key
-does on that body, and a setup outside what its spin-up was tested on (a finer
-mesh, another Europa start date, another albedo law) warns. A changed engine default for a key the
+documented keys, each with a reason. Every preset writes the engine-default
+albedo law with a reason per body, and a setup outside what its ladder measured
+(a finer mesh, another Europa start date) warns. A changed engine default for a key the
 preset does not write changes nothing it writes, and ``Setup.script()`` run in
 a fresh interpreter writes the same bytes. The script prints PASS, FAIL or
 ERROR per test and exits 1 if any test fails, else 0.
@@ -22,7 +24,10 @@ Run directly (no pytest needed)::
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import dataclasses
+import json
 import math
 import os
 import re
@@ -34,7 +39,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src" / "python"))
 
-from ptm import body_capabilities, config, presets  # noqa: E402
+from ptm import body_capabilities, config, presets, spinup_ladders  # noqa: E402
 from ptm.body_table import IMPLEMENTED_BODIES  # noqa: E402
 
 IDENTITY_KEYS = ("simulation.body", "simulation.start_time", "simulation.duration_days",
@@ -42,7 +47,63 @@ IDENTITY_KEYS = ("simulation.body", "simulation.start_time", "simulation.duratio
                  "radiation.enabled", "illumination.use_albedo_map",
                  "thermophysical.incidence_angle_albedo", "thermal.use_gpu")
 
-FIRST_CUT_SPINUP = {"Moon": 32.0, "Europa": 64.0, "Mercury": 4.0}
+# The table shipped in the package, as imported (before any test installs the placeholder).
+SHIPPED = copy.deepcopy(spinup_ladders.LADDERS)
+
+# PLACEHOLDER spin-up ladders, FOR TESTS ONLY. NOT MEASURED with the presets' albedo law and
+# never shipped: test_shipped_table checks the package holds none of it. The shape follows
+# ptm.spinup_ladders; the numbers are round values near earlier ladders so the mapping picks
+# different N per body (0.5 K default: Moon 32, Europa 128, Mercury 4).
+PLACEHOLDER = {
+    "global_body/Moon": {
+        "resolution": 3, "incidence_angle_albedo": False,
+        "dates": ["2026-04-05T00:00:00", "2026-06-30T15:43:12", "2026-09-25T07:26:24",
+                  "2026-12-20T23:09:36"],
+        "reference": "PLACEHOLDER N=64",
+        "ladder": [{"N": 8, "worst_max_K": 0.9}, {"N": 16, "worst_max_K": 0.3},
+                   {"N": 32, "worst_max_K": 0.03}, {"N": 64, "worst_max_K": 0.002}],
+        "source": "PLACEHOLDER, tests only"},
+    "global_body/Europa": {
+        "resolution": 4, "incidence_angle_albedo": False,
+        "dates": ["2025-01-01T00:00:00", "2026-09-01T19:19:05", "2026-12-16T20:04:47"],
+        "reference": "PLACEHOLDER N=256",
+        "ladder": [{"N": 32, "worst_max_K": 1.1}, {"N": 64, "worst_max_K": 0.49},
+                   {"N": 128, "worst_max_K": 0.1}],
+        "source": "PLACEHOLDER, tests only"},
+    "global_body/Mercury": {
+        "resolution": 3, "incidence_angle_albedo": False,
+        "dates": ["2026-01-01T00:00:00"],
+        "reference": "PLACEHOLDER N=64",
+        "ladder": [{"N": 2, "worst_max_K": 0.4}, {"N": 4, "worst_max_K": 0.02}],
+        "source": "PLACEHOLDER, tests only"},
+}
+
+# Spin-up length each preset gets from PLACEHOLDER at the default 0.5 K.
+PLACEHOLDER_N = {"Moon": 32.0, "Europa": 128.0, "Mercury": 4.0}
+
+
+@contextlib.contextmanager
+def _ladders(table):
+    """Install a ladder table in ptm.spinup_ladders (the object presets reads) for a block."""
+    live = spinup_ladders.LADDERS
+    assert presets.SPINUP_LADDERS is live
+    saved = copy.deepcopy(live)
+    live.clear()
+    live.update(copy.deepcopy(table))
+    try:
+        yield live
+    finally:
+        live.clear()
+        live.update(saved)
+
+# Runs Setup.script() in a fresh interpreter with a ladder table installed first, since the
+# package table of a fresh interpreter is the shipped one.
+_BOOT = (
+    "import json, runpy, sys\n"
+    "import ptm.spinup_ladders\n"
+    "with open(sys.argv[1]) as fh:\n"
+    "    ptm.spinup_ladders.LADDERS.update(json.load(fh))\n"
+    "runpy.run_path(sys.argv[2], run_name='__main__')\n")
 
 
 def _flat(cfg, prefix=""):
@@ -81,19 +142,18 @@ def _raises(func, *words):
 
 
 def test_tables_cover_every_implemented_body():
-    """Each per-body table has exactly the engine's bodies; SPINUP holds the first-cut values."""
+    """Each per-body table has exactly the engine's bodies; bodies are offered without a ladder."""
     bodies = set(IMPLEMENTED_BODIES)
-    assert set(presets.SPINUP) == {f"global_body/{b}" for b in bodies}, presets.SPINUP.keys()
+    assert set(presets.ALBEDO_LAW) == {f"global_body/{b}" for b in bodies}
     assert set(presets._BODY_ROWS) == bodies, presets._BODY_ROWS.keys()
     assert {b: r["resolution"] for b, r in presets._BODY_ROWS.items()} == \
         {"Moon": 3, "Europa": 4, "Mercury": 3}
     assert set(presets.model_types()[0].bodies) == bodies
-    for body, orbits in FIRST_CUT_SPINUP.items():
-        row = presets.SPINUP[f"global_body/{body}"]
-        assert set(row) == {"equilibration_orbits", "seed_seasonal", "status", "evidence"}, row
-        assert row["equilibration_orbits"] == orbits and row["seed_seasonal"] is None, row
-        assert row["status"] == "pending-decision", row
-        assert "self-convergence" in row["evidence"] and "bar 0.5 K" in row["evidence"], row
+    assert set(PLACEHOLDER) == set(presets.ALBEDO_LAW)
+    # Offered (so the setup page lists them) even with no ladder; build() refuses then.
+    with _ladders({}):
+        assert set(presets.model_types()[0].bodies) == bodies
+    assert not hasattr(presets, "SPINUP")
     assert [m.id for m in presets.model_types()] == ["global_body"]
     assert presets.model_types("Bennu") == []
     for body in IMPLEMENTED_BODIES:
@@ -112,8 +172,7 @@ def test_identity_keys_on_every_body_and_window():
         assert flat["illumination.use_albedo_map"] is False
         assert flat["thermal.use_gpu"] is False
         assert flat["mesh.resolution"] == presets._BODY_ROWS[setup.body]["resolution"]
-        want = {"Moon": True, "Europa": True, "Mercury": False}[setup.body]
-        assert flat["thermophysical.incidence_angle_albedo"] is want, setup.body
+        assert flat["thermophysical.incidence_angle_albedo"] is False, setup.body
 
 
 def test_validate_finds_nothing_on_every_preset():
@@ -139,7 +198,17 @@ def test_no_view_factor_thermal_dt_or_gpu_key():
         assert not timed, timed
         thermal = {k for k in flat if k.startswith("thermal.")}
         assert thermal <= allowed_thermal, thermal - allowed_thermal
-        assert flat["thermal.equilibration_orbits"] == FIRST_CUT_SPINUP[setup.body]
+        assert flat["thermal.equilibration_orbits"] == PLACEHOLDER_N[setup.body]
+        # One spin-up key, whatever the criterion.
+        spin = [k for k in config.schema() if presets._is_spinup_key(k)]
+        assert len(spin) > 5, spin
+        assert [k for k in flat if k in spin] == ["thermal.equilibration_orbits"], flat
+    for accuracy in (0.06, 0.5, 2.0, 50.0):
+        flat = _flat(presets.build("global_body", body="Moon",
+                                   choices={"spinup_accuracy_K": accuracy}).config)
+        assert [k for k in flat if presets._is_spinup_key(k)] == \
+            ["thermal.equilibration_orbits"], (accuracy, flat)
+        assert not [k for k in flat if "accuracy" in k], flat
         assert not [k for k in flat if "gpu" in k and flat[k] is not False], flat
 
 
@@ -184,17 +253,16 @@ def test_seasonal_refused_on_mercury_and_europa_with_the_reason():
     europa_text = (
         "Europa's seasons follow Jupiter's 11.86-year orbit (subsolar latitude within about "
         "3°, solar flux varying about 22%). The engine sizes the ground column from Europa's "
-        "3.55 d day (0.53 m, under half the 1.2 m seasonal skin depth) and spins up for about "
-        "227 days, so a one-Jupiter-year run would not represent the seasonal temperature "
+        "3.55 d day (0.53 m, under half the 1.2 m seasonal skin depth) and counts its spin-up "
+        "in those days, so a one-Jupiter-year run would not represent the seasonal temperature "
         "wave. Use a custom window if you need one.")
     exc = _raises(lambda: presets.build("global_body", body="Europa", window="seasonal"))
     assert str(exc) == europa_text, str(exc)
     options = {o.kind: o for o in presets.model_types("Europa")[0].windows("Europa")}
     assert options["seasonal"].offered is False and options["seasonal"].reason == europa_text
     assert options["diurnal"].offered and options["custom"].offered
-    # 227 days is the preset's spin-up, 64 orbits of the engine's 3.55 d day.
-    orbits = presets.SPINUP["global_body/Europa"]["equilibration_orbits"]
-    assert round(orbits * body_capabilities.solar_day_days("Europa")) == 227
+    # The text quotes no spin-up length: that follows from the criterion.
+    assert not re.search(r"\d+ days", europa_text), europa_text
     # A custom window of one Jupiter year is still built, as the refusal says.
     year = body_capabilities.heliocentric_period_days("Europa")
     custom = presets.build("global_body", body="Europa", window="custom",
@@ -213,9 +281,10 @@ def test_quickstart_differences_are_documented():
     expected = {
         "Moon": {"output.directory", "simulation.duration_days", "simulation.timesteps",
                  "thermal.equilibration_orbits",
-                 "thermal.equilibration_samples_per_diurnal_cycle"},
+                 "thermal.equilibration_samples_per_diurnal_cycle",
+                 "thermophysical.incidence_angle_albedo"},
         "Europa": {"output.directory", "output.vtk_mode", "simulation.timesteps",
-                   "thermal.equilibration_orbits"},
+                   "thermal.equilibration_orbits", "thermophysical.incidence_angle_albedo"},
     }
     for body, keys in expected.items():
         text = (REPO_ROOT / f"examples/quickstart_{body.lower()}_diurnal.yaml").read_text()
@@ -225,7 +294,8 @@ def test_quickstart_differences_are_documented():
         for key, ours, theirs, reason in diff:
             assert reason, (body, key, ours, theirs)
         reasons = {d[0]: d[3] for d in diff}
-        assert "pending decision" in reasons["thermal.equilibration_orbits"]
+        assert reasons["thermal.equilibration_orbits"].startswith("0.5 K requested; N=")
+        assert reasons["thermophysical.incidence_angle_albedo"].startswith("Engine default")
         assert "solar day / 96" in reasons["simulation.timesteps"]
         if body == "Europa":
             assert reasons["output.vtk_mode"].endswith("output.format is binary."), reasons
@@ -294,8 +364,9 @@ def test_changed_lists_every_key_with_source_and_reason():
             assert value == flat[key] and reason, key
             assert source in ("preset", "user", "identity"), source
             if key == "thermal.equilibration_orbits":
-                assert source == "preset" and "pending decision" in reason, reason
-                assert presets.SPINUP[f"global_body/{setup.body}"]["evidence"] in reason
+                assert source == "preset" and " K requested; N=" in reason, reason
+                ladder = PLACEHOLDER[f"global_body/{setup.body}"]
+                assert ladder["reference"] in reason and ", ".join(ladder["dates"]) in reason
             elif source == "identity":
                 assert presets._same(value, specs[key].default), key
                 assert "Equal to the engine default" in reason, reason
@@ -310,6 +381,23 @@ def test_changed_lists_every_key_with_source_and_reason():
     europa = {k: s for k, _, s, _ in presets.build("global_body", body="Europa").changed}
     assert europa["simulation.start_time"] == "identity"            # engine default date
     assert europa["simulation.duration_days"] == "identity"         # engine default 3.55 d
+    # The spin-up reason, in the words the setup review shows.
+    reason = _reasons(presets.build("global_body", body="Moon"))["thermal.equilibration_orbits"]
+    assert reason.startswith(
+        "0.5 K requested; N=32 measured 0.03 K worst over 4 start dates (2x margin). "), reason
+    assert "N=8 0.9 K, N=16 0.3 K, N=32 0.03 K, N=64 0.002 K." in reason, reason
+    assert "icosphere level 3 with incidence_angle_albedo false" in reason, reason
+    one = _reasons(presets.build("global_body", body="Mercury"))["thermal.equilibration_orbits"]
+    assert "worst over 1 start date (2x margin)" in one, one
+    # The spin-up length is the preset's even when it equals the engine default.
+    table = copy.deepcopy(PLACEHOLDER)
+    default_n = config.schema()["thermal.equilibration_orbits"].default
+    table["global_body/Mercury"]["ladder"].insert(0, {"N": default_n, "worst_max_K": 0.6})
+    with _ladders(table):
+        setup = presets.build("global_body", body="Mercury", choices={"spinup_accuracy_K": 1.2})
+        spin = [c for c in setup.changed if c[0] == "thermal.equilibration_orbits"][0]
+        assert spin[1] == default_n and spin[2] == "preset", spin
+        assert "Equal to the engine default" not in spin[3], spin
 
 
 def test_script_round_trip():
@@ -318,18 +406,25 @@ def test_script_round_trip():
               presets.build("global_body", body="Europa", where="global", window="custom",
                             choices={"duration_days": 1.25, "timesteps": 30, "resolution": 2,
                                      "start_time": "2025-03-01T06:00:00", "threads": 2,
-                                     "output_directory": "out/europa"}),
+                                     "output_directory": "out/europa",
+                                     "spinup_accuracy_K": 2.5}),
               presets.build("global_body", body="mercury", choices={"resolution": 2})]
+    criteria = ("0.5 K", "2.5 K", "0.5 K")
     env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src" / "python"))
     with tempfile.TemporaryDirectory() as tmp:
+        boot, table = Path(tmp) / "boot.py", Path(tmp) / "ladders.json"
+        boot.write_text(_BOOT)
+        table.write_text(json.dumps(PLACEHOLDER))
         for i, setup in enumerate(setups):
             path = Path(tmp) / f"s{i}.py"
             path.write_text(setup.script(f"c{i}.yaml"))
-            subprocess.run([sys.executable, str(path)], cwd=tmp, env=env, check=True)
+            subprocess.run([sys.executable, str(boot), str(table), str(path)], cwd=tmp,
+                           env=env, check=True)
             text = (Path(tmp) / f"c{i}.yaml").read_text()
             assert text == setup.dumps(), (setup.body, text)
             assert config.loads(text) == setup.config
             assert text.startswith("# PTM3D standard setup")
+            assert f"# Spin-up accuracy criterion {criteria[i]} (per-face maximum" in text, text
             # The script rebuilds the same setup, arguments included.
             space = {}
             cwd = os.getcwd()
@@ -341,6 +436,17 @@ def test_script_round_trip():
             again = space["setup"]
             assert (again.model_type, again.body, again.where, again.window, again.choices) == \
                 (setup.model_type, setup.body, setup.where, setup.window, setup.choices)
+        # The criterion is a choice, so it is in the script; the default is not written.
+        assert "'spinup_accuracy_K': 2.5" in setups[1].script()
+        assert "spinup_accuracy_K" not in setups[0].script()
+        assert setups[1].config["thermal"]["equilibration_orbits"] == 32.0   # 1.1 K <= 2.5 / 2
+        # Without a shipped ladder, the script in a fresh interpreter refuses, as the package
+        # does (with one shipped, test_shipped_table covers the package).
+        if "global_body/Moon" not in SHIPPED:
+            path = Path(tmp) / "s0.py"
+            bare = subprocess.run([sys.executable, str(path)], cwd=tmp, env=env,
+                                  capture_output=True, text=True)
+            assert bare.returncode != 0 and "No measured spin-up ladder" in bare.stderr, bare.stderr
 
 
 def test_refusals():
@@ -367,6 +473,15 @@ def test_refusals():
                                       choices={"duration_days": bad}), "must be")
     _raises(lambda: build("global_body", body="Moon", window="custom",
                           choices={"duration_days": 1.0, "timesteps": 0}), "must be")
+    for bad in (0, -0.5, math.nan, math.inf, "0.5", True, None):
+        _raises(lambda bad=bad: build("global_body", body="Moon",
+                                      choices={"spinup_accuracy_K": bad}),
+                "choices['spinup_accuracy_K'] must be a finite number > 0 [K]")
+        _raises(lambda bad=bad: presets.spinup_orbits("global_body", "Moon", bad),
+                "spin-up accuracy must be a finite number > 0 [K]")
+    _raises(lambda: presets.spinup_orbits("small_body", "Moon"), "Unknown model type")
+    stored = build("global_body", body="Moon", choices={"spinup_accuracy_K": 1}).choices
+    assert type(stored["spinup_accuracy_K"]) is float and stored["spinup_accuracy_K"] == 1.0
 
 
 def test_choices_stored_as_plain_values():
@@ -409,6 +524,15 @@ def test_body_without_a_row_is_refused():
                 "No albedo law chosen for global_body/Mercury")
     finally:
         presets.ALBEDO_LAW["global_body/Mercury"] = law
+    # A body without a measured ladder is still offered, and refused by build().
+    table = {k: v for k, v in PLACEHOLDER.items() if k != "global_body/Mercury"}
+    with _ladders(table):
+        assert "Mercury" in presets.model_types()[0].bodies
+        assert presets.model_types("Mercury")[0].defaults("Mercury")["spinup_accuracy_K"] == 0.5
+        _raises(lambda: presets.build("global_body", body="Mercury"),
+                "No measured spin-up ladder for global_body/Mercury",
+                "comes only from measured ladders")
+        presets.build("global_body", body="Moon")
 
 
 def _reasons(setup):
@@ -421,78 +545,165 @@ def _issues(setup, key):
     return [i for i in setup.issues if i.key == key]
 
 
-def test_albedo_law_reasons_state_the_true_effect():
-    """Each body's albedo reason names the law the key selects; the Moon's choice is pending."""
-    assert set(presets.ALBEDO_LAW) == set(presets.SPINUP), presets.ALBEDO_LAW.keys()
-    for key, row in presets.ALBEDO_LAW.items():
-        assert set(row) == {"incidence_angle_albedo", "status", "spinup_tested_with"}, row
-        # The spin-up length was tested with the law the preset writes. Flipping a law
-        # means testing the spin-up again and changing spinup_tested_with with it.
-        assert row["incidence_angle_albedo"] is row["spinup_tested_with"], key
-    want = {"Moon": (True, "pending-decision"), "Europa": (True, "reviewed"),
-            "Mercury": (False, "reviewed")}
-    for body, (law, status) in want.items():
-        row = presets.ALBEDO_LAW[f"global_body/{body}"]
-        assert (row["incidence_angle_albedo"], row["status"]) == (law, status), (body, row)
+def test_albedo_law_is_the_engine_default_on_every_body():
+    """Every preset writes the engine-default albedo law, decided, with a true reason per body."""
     key = "thermophysical.incidence_angle_albedo"
-    moon = presets.build("global_body", body="Moon")
-    reason = _reasons(moon)[key]
-    for words in ("Hapke", "Moon quickstart", "Hayne et al. (2017) Eq. A8", "Diviner",
-                  "a = 0.06, b = 0.25", "10.8 K warmer at 60 deg", "38.7 K warmer near the poles",
-                  "pending decision"):
-        assert words in reason, (words, reason)
-    assert "14 K" not in reason, reason
-    assert "Albedo law: Hapke (incidence_angle_albedo true), status: pending-decision." in \
-        moon.header, moon.header
-    europa = _reasons(presets.build("global_body", body="Europa"))[key]
-    for words in ("Hapke", "0.50 at normal incidence", "0.60 at 60 deg",
-                  "about 7 K colder at 60 deg noon", "constant 0.5", "not fitted to Europa data"):
-        assert words in europa, (words, europa)
-    assert "pending" not in europa, europa
-    mercury_setup = presets.build("global_body", body="Mercury")
-    mercury = _reasons(mercury_setup)[key]
-    for words in ("Hayne et al. (2017) Eq. A8 form", "a = 0.02, b = 0", "0.07 at normal incidence",
-                  "0.117 at 60 deg", "0.23 at grazing", "no stated Mercury provenance"):
-        assert words in mercury, (words, mercury)
-    assert not mercury.startswith("Constant albedo") and "pending" not in mercury, mercury
-    assert "Albedo law: engine default (incidence_angle_albedo false), status: reviewed." in \
-        mercury_setup.header, mercury_setup.header
-    # Flipping the Moon to the engine default is one value; its reason is already written,
-    # and until the spin-up is tested again with it the setup warns.
-    row = presets.ALBEDO_LAW["global_body/Moon"]
-    saved = dict(row)
-    row["incidence_angle_albedo"] = False
-    try:
-        flipped = presets.build("global_body", body="Moon")
-    finally:
-        row.clear()
-        row.update(saved)
-    assert flipped.config["thermophysical"]["incidence_angle_albedo"] is False
-    sources = {k: s for k, _, s, _ in flipped.changed}
-    assert sources[key] == "identity", sources[key]
-    reason = _reasons(flipped)[key]
-    assert reason.startswith("Engine default: the Hayne et al. (2017) Eq. A8 law"), reason
-    for words in ("Hapke", "10.8 K warmer at 60 deg", "38.7 K warmer near the poles",
-                  "pending decision"):
-        assert words in reason, (words, reason)
-    issues = _issues(flipped, key)
-    assert len(issues) == 1 and issues[0].severity == "warning", flipped.issues
-    assert "tested with incidence_angle_albedo true" in issues[0].message, issues[0]
-    assert _issues(moon, key) == []
-
-
-def test_spinup_evidence_text():
-    """Moon evidence: four dates and the pending alternative; Europa: one date; values unchanged."""
-    moon = presets.SPINUP["global_body/Moon"]["evidence"]
-    for words in ("four start dates", "2026-04-05 + k * 86.655 d", "16 orbits 0.235 K",
-                  "32 orbits 0.023 K", "64 vs 128: 0.0004 K",
-                  "alternative pending: seed_seasonal auto with 16 orbits, 0.127 K"):
+    assert config.schema()[key].default is False
+    for name, row in presets.ALBEDO_LAW.items():
+        assert row == {"incidence_angle_albedo": False, "status": "decided"}, (name, row)
+    written = " Written so the review of the setup, and the config itself, show which law the run uses."
+    identity = " Equal to the engine default, and written so the config does not depend on it."
+    for body in IMPLEMENTED_BODIES:
+        setup = presets.build("global_body", body=body)
+        sources = {k: s for k, _, s, _ in setup.changed}
+        assert sources[key] == "identity", (body, sources[key])
+        reason = _reasons(setup)[key]
+        assert reason.startswith("Engine default") and reason.endswith(written + identity), reason
+        assert "pending" not in reason and "spin-up test" not in reason, reason
+        assert "Albedo law: engine default (incidence_angle_albedo false), status: decided." \
+            in setup.header, setup.header
+        assert setup.issues == [], setup.issues
+    moon = _reasons(presets.build("global_body", body="Moon"))[key]
+    for words in ("Hayne et al. (2017) Eq. A8 law fitted to Diviner data", "a = 0.06, b = 0.25",
+                  "chosen because it reproduces the fits of Hayne et al. (2017, JGR Planets)",
+                  "10.8 K warmer at 60 deg", "38.7 K warmer near the poles"):
         assert words in moon, (words, moon)
-    europa = presets.SPINUP["global_body/Europa"]["evidence"]
-    assert "one start date (2025-01-01, near a Jupiter solstice)" in europa, europa
-    for body, orbits in FIRST_CUT_SPINUP.items():
-        row = presets.SPINUP[f"global_body/{body}"]
-        assert row["equilibration_orbits"] == orbits and row["seed_seasonal"] is None, row
+    europa = _reasons(presets.build("global_body", body="Europa"))[key]
+    for words in ("constant albedo of 0.5", "no Hayne et al. (2017) coefficients for Europa",
+                  "apply the engine default on every body", "about 7 K colder at 60 deg noon",
+                  "not fitted to Europa data"):
+        assert words in europa, (words, europa)
+    assert "reproduces" not in europa, europa
+    mercury = _reasons(presets.build("global_body", body="Mercury"))[key]
+    for words in ("Hayne et al. (2017) Eq. A8 form", "a = 0.02, b = 0", "0.07 at normal incidence",
+                  "0.117 at 60 deg", "0.23 at grazing", "apply the engine default on every body",
+                  "no stated Mercury provenance"):
+        assert words in mercury, (words, mercury)
+    assert "reproduces" not in mercury, mercury
+    # A ladder measured with another law does not apply: refused, not warned.
+    table = copy.deepcopy(PLACEHOLDER)
+    table["global_body/Moon"]["incidence_angle_albedo"] = True
+    with _ladders(table):
+        _raises(lambda: presets.build("global_body", body="Moon"),
+                "measured with incidence_angle_albedo true", "preset writes false",
+                "the ladder does not apply")
+
+
+def test_spinup_mapping_margin_and_monotone():
+    """N = smallest measured N with worst <= criterion / 2; looser criteria never lengthen it."""
+    assert presets.SPINUP_MARGIN == 2.0 and presets.DEFAULT_SPINUP_ACCURACY_K == 0.5
+    for name, row in PLACEHOLDER.items():
+        body = name.split("/")[1]
+        rungs = row["ladder"]
+        smallest = 2.0 * rungs[-1]["worst_max_K"]
+        criteria = sorted({smallest * f for f in (1.0, 1.3, 2.0, 5.0, 40.0, 1e3)}
+                          | {2.0 * r["worst_max_K"] for r in rungs}
+                          | {2.0 * r["worst_max_K"] * (1 + 1e-9) for r in rungs}
+                          | {2.0 * r["worst_max_K"] * (1 - 1e-9) for r in rungs[:-1]})
+        previous = math.inf
+        for accuracy in criteria:
+            n, err = presets.spinup_orbits("global_body", body, accuracy)
+            index = [r["N"] for r in rungs].index(n)
+            assert err == rungs[index]["worst_max_K"] <= accuracy / 2, (body, accuracy, n)
+            # The margin: the next shorter measured N would not be within criterion / 2.
+            if index:
+                assert rungs[index - 1]["worst_max_K"] > accuracy / 2, (body, accuracy, n)
+            assert n <= previous, (body, accuracy, n, previous)
+            previous = n
+            built = presets.build("global_body", body=body, choices={"spinup_accuracy_K": accuracy})
+            assert built.config["thermal"]["equilibration_orbits"] == n
+        # On the boundary the rung counts (<=); just above its error doubled, it does not.
+        for r in rungs:
+            assert presets.spinup_orbits("global_body", body, 2.0 * r["worst_max_K"])[0] <= r["N"]
+        # A criterion looser than the error at the smallest N gives the smallest N.
+        assert presets.spinup_orbits("global_body", body, 1e6)[0] == rungs[0]["N"]
+    # The default criterion, given or not, is 0.5 K.
+    for body, n in PLACEHOLDER_N.items():
+        assert presets.model_types()[0].defaults(body)["spinup_accuracy_K"] == 0.5
+        assert presets.spinup_orbits("global_body", body)[0] == n
+        plain = presets.build("global_body", body=body)
+        given = presets.build("global_body", body=body, choices={"spinup_accuracy_K": 0.5})
+        assert plain.config == given.config and plain.dumps() == given.dumps(), body
+        assert plain.config["thermal"]["equilibration_orbits"] == n
+        assert "# Spin-up accuracy criterion 0.5 K (per-face maximum surface temperature " \
+            "error): " in plain.dumps(), plain.header
+    # Europa at 0.5 K: 64 orbits (0.49 K) passes the bar but not the 2x margin, so 128.
+    assert presets.spinup_orbits("global_body", "Europa", 0.5) == (128.0, 0.1)
+    assert presets.spinup_orbits("global_body", "Europa", 0.98) == (64.0, 0.49)
+
+
+def test_spinup_refused_outside_the_measured_range():
+    """A criterion no measured N meets is refused with the measured range; never extrapolated."""
+    msg = str(_raises(lambda: presets.build("global_body", body="Moon",
+                                            choices={"spinup_accuracy_K": 0.0039})))
+    assert msg == (
+        "A spin-up accuracy of 0.0039 K needs a measured error of at most 0.00195 K (2x "
+        "margin), but the spin-up ladder of global_body/Moon was measured only from N=8 to 64 "
+        "orbits (0.9 to 0.002 K worst over 4 start dates), so criteria from 0.004 K up are "
+        "offered. Lengths outside the measured ladder are not extrapolated."), msg
+    assert presets.spinup_orbits("global_body", "Moon", 0.004) == (64.0, 0.002)
+    _raises(lambda: presets.spinup_orbits("global_body", "Mercury", 0.039),
+            "N=2 to 4 orbits (0.4 to 0.02 K worst over 1 start date)", "from 0.04 K up")
+    # Nothing calls the engine's spin-up predictor.
+    source = (REPO_ROOT / "src/python/ptm/presets.py").read_text()
+    assert "predict" not in source.replace("spin-up predictor", ""), "predictor referenced"
+
+
+def test_ladder_table_checked():
+    """A malformed ladder is refused with the fault, never used."""
+    def broken(change):
+        table = copy.deepcopy(PLACEHOLDER)
+        change(table["global_body/Moon"])
+        return table
+
+    cases = [
+        (lambda r: r.pop("dates"), "malformed: no dates"),
+        (lambda r: r.pop("source"), "malformed: no source"),
+        (lambda r: r.update(resolution=3.0), "resolution 3.0 is not an int >= 1"),
+        (lambda r: r.update(incidence_angle_albedo=0), "is not a bool"),
+        (lambda r: r.update(dates=[]), "not a non-empty list"),
+        (lambda r: r.update(dates=["2026-04-05"]), "not a non-empty list"),
+        (lambda r: r.update(ladder=[]), "the ladder is empty"),
+        (lambda r: r["ladder"].append([128, 0.001]), "rung [128, 0.001] is not a mapping"),
+        (lambda r: r["ladder"][1].pop("worst_max_K"), "worst_max_K None at N=16"),
+        (lambda r: r["ladder"].reverse(), "above the previous N"),
+        (lambda r: r["ladder"][1].update(N=8), "N 8 is not a number > 0 above the previous N (8)"),
+        (lambda r: r["ladder"][0].update(N=0), "N 0 is not"),
+        (lambda r: r["ladder"][2].update(worst_max_K=math.nan), "worst_max_K nan at N=32"),
+        (lambda r: r["ladder"][2].update(worst_max_K=-0.1), "is not a finite number >= 0"),
+        (lambda r: r["ladder"][2].update(worst_max_K="0.03"), "is not a finite number >= 0"),
+        (lambda r: r["ladder"][2].update(worst_max_K=0.5),
+         "the error grows from 0.3 K to 0.5 K at N=32"),
+    ]
+    for change, words in cases:
+        with _ladders(broken(change)):
+            _raises(lambda: presets.build("global_body", body="Moon"),
+                    "The spin-up ladder of global_body/Moon in ptm.spinup_ladders is malformed",
+                    words)
+            presets.build("global_body", body="Europa")
+    # A flat stretch (equal errors) is a converged ladder, not a fault.
+    with _ladders(broken(lambda r: r["ladder"][3].update(worst_max_K=0.03))):
+        assert presets.spinup_orbits("global_body", "Moon") == (32.0, 0.03)
+
+
+def test_shipped_table():
+    """The package ships only measured ladders: empty (every build refused) or well-formed."""
+    text = (REPO_ROOT / "src/python/ptm/spinup_ladders.py").read_text()
+    assert "PLACEHOLDER" not in text.upper(), "placeholder text in the package"
+    assert "PLACEHOLDER" not in json.dumps(SHIPPED).upper()
+    with _ladders(SHIPPED):
+        for body in IMPLEMENTED_BODIES:
+            key = f"global_body/{body}"
+            if key not in SHIPPED:
+                _raises(lambda body=body: presets.build("global_body", body=body),
+                        f"No measured spin-up ladder for {key}")
+                continue
+            row = presets._ladder(key)
+            assert row["resolution"] == presets._BODY_ROWS[body]["resolution"], key
+            assert row["incidence_angle_albedo"] is \
+                presets.ALBEDO_LAW[key]["incidence_angle_albedo"], key
+            setup = presets.build("global_body", body=body)
+            assert setup.issues == [], (key, setup.issues)
 
 
 def _engine_icosphere_polar_latitudes(levels):
@@ -552,7 +763,7 @@ def test_resolution_above_tested_warned():
     issues = _issues(moon, "mesh.resolution")
     assert len(issues) == 1 and issues[0].severity == "warning", moon.issues
     assert issues[0].message == (
-        "The spin-up length (32 orbits) was tested on icosphere level 3, whose faces nearest "
+        "The spin-up length (32 orbits) was measured on icosphere level 3, whose faces nearest "
         "the poles are at 85.1° latitude. At level 4 they reach 87.5°, where the ground stays "
         "colder and settles more slowly, so polar temperatures may not have settled."), issues[0]
     assert issues[0].action == (
@@ -561,9 +772,15 @@ def test_resolution_above_tested_warned():
     europa = presets.build("global_body", body="Europa", choices={"resolution": 5})
     issues = _issues(europa, "mesh.resolution")
     assert len(issues) == 1, europa.issues
-    assert "(64 orbits) was tested on icosphere level 4" in issues[0].message
+    assert "(128 orbits) was measured on icosphere level 4" in issues[0].message
     assert "at 87.5° latitude. At level 5 they reach 88.8°" in issues[0].message
-    assert "poleward of 88°" in issues[0].action and "= 128 " in issues[0].action
+    assert "poleward of 88°" in issues[0].action and "= 256 " in issues[0].action
+    # The tested level is the ladder's: a default level above it warns too.
+    table = copy.deepcopy(PLACEHOLDER)
+    table["global_body/Moon"]["resolution"] = 2
+    with _ladders(table):
+        issues = _issues(presets.build("global_body", body="Moon"), "mesh.resolution")
+        assert len(issues) == 1 and "measured on icosphere level 2" in issues[0].message, issues
     for body, level in (("Moon", 3), ("Moon", 1), ("Europa", 4), ("Mercury", 2)):
         setup = presets.build("global_body", body=body, choices={"resolution": level})
         assert setup.issues == [], (body, level, setup.issues)
@@ -583,19 +800,33 @@ def test_resolution_above_tested_warned():
 
 
 def test_europa_start_date_warned():
-    """Only Europa warns on a start date other than the one its spin-up was tested at."""
+    """Only Europa warns on a start date that is not one of its ladder's dates."""
     europa = presets.build("global_body", body="Europa",
                            choices={"start_time": "2025-07-01T00:00:00"})
     issues = _issues(europa, "simulation.start_time")
     assert len(issues) == 1 and issues[0].severity == "warning", europa.issues
-    assert issues[0].message.startswith(
-        "The spin-up length was tested at one start date (2025-01-01, near a Jupiter "
-        "solstice). At other Jupiter seasons the faces near the poles see a different grazing "
-        "Sun"), issues[0]
-    assert "thermal.equilibration_orbits = 128" in issues[0].action, issues[0]
-    same = presets.build("global_body", body="Europa", window="custom",
-                         choices={"start_time": "2025-01-01T00:00:00", "duration_days": 2.0})
-    assert _issues(same, "simulation.start_time") == [], same.issues
+    assert issues[0].message == (
+        "The spin-up length was measured at 3 start dates (2025-01-01T00:00:00, "
+        "2026-09-01T19:19:05, 2026-12-16T20:04:47). At other Jupiter seasons the faces near the "
+        "poles see a different grazing Sun, so polar temperatures may not have settled."), issues[0]
+    assert "thermal.equilibration_orbits = 256" in issues[0].action, issues[0]
+    for date in PLACEHOLDER["global_body/Europa"]["dates"]:
+        same = presets.build("global_body", body="Europa", window="custom",
+                             choices={"start_time": date, "duration_days": 2.0})
+        assert _issues(same, "simulation.start_time") == [], same.issues
+    # The default start: one of the ladder's dates, or said not to be (and then warned).
+    key = "simulation.start_time"
+    assert "one of the start dates this preset's spin-up ladder was measured at" in \
+        _reasons(presets.build("global_body", body="Europa"))[key]
+    table = copy.deepcopy(PLACEHOLDER)
+    table["global_body/Europa"]["dates"] = ["2026-09-01T19:19:05"]
+    with _ladders(table):
+        moved = presets.build("global_body", body="Europa")
+        assert _reasons(moved)[key].startswith(
+            "Default window start. It is not one of the start dates this preset's spin-up ladder "
+            "was measured at (2026-09-01T19:19:05)."), _reasons(moved)[key]
+        assert "measured at 1 start date (2026-09-01T19:19:05)" in \
+            _issues(moved, key)[0].message, moved.issues
     for body in ("Moon", "Mercury"):
         other = presets.build("global_body", body=body,
                               choices={"start_time": "2027-02-03T00:00:00"})
@@ -619,8 +850,10 @@ def test_cadence_resolution_and_window_text():
         for k, reason in _reasons(setup).items():
             assert "laptop" not in reason, (setup.body, k, reason)
         res = _reasons(setup)["mesh.resolution"]
-        default_diurnal = setup.window == "diurnal" and "resolution" not in setup.choices
-        assert ("under a minute on 8 CPU threads" in res) is default_diurnal, (setup.window, res)
+        default = "resolution" not in setup.choices
+        assert ("the level its spin-up ladder was measured on" in res) is default, res
+        # No run-time claim: the ladder lengths were not timed at the chosen N.
+        assert "minute" not in res and "threads" not in res, res
     moon = _reasons(presets.build("global_body", body="Moon"))
     assert moon["simulation.duration_days"].startswith("One solar day of the Moon ("), moon
     assert "One solar day of Europa (the engine's 3.55 d day" in \
@@ -639,8 +872,11 @@ TESTS = [
     test_no_view_factor_thermal_dt_or_gpu_key,
     test_window_lengths_and_cadence,
     test_seasonal_refused_on_mercury_and_europa_with_the_reason,
-    test_albedo_law_reasons_state_the_true_effect,
-    test_spinup_evidence_text,
+    test_albedo_law_is_the_engine_default_on_every_body,
+    test_spinup_mapping_margin_and_monotone,
+    test_spinup_refused_outside_the_measured_range,
+    test_ladder_table_checked,
+    test_shipped_table,
     test_resolution_above_tested_warned,
     test_europa_start_date_warned,
     test_cadence_resolution_and_window_text,
@@ -660,7 +896,8 @@ def main():
     failures = 0
     for test in TESTS:
         try:
-            test()
+            with _ladders(PLACEHOLDER):
+                test()
         except AssertionError as exc:
             failures += 1
             print(f"FAIL {test.__name__}\n     {exc}")
