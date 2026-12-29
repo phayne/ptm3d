@@ -1293,7 +1293,7 @@ def _suite_inputs_from_manifest(manifest: dict, args) -> dict:
 #: scripts/validation_arms.json.
 _DEFAULT_INPUT_RECIPES = {
     "crater80N_coupled.vf": {
-        "config": "examples/tutorial04_crater80N_coupled.yaml",
+        "config": "examples/validation/baseline_crater80N_coupled_cpu.yaml",
         "args": ["--rad-view-factor-file", "{self}"]},
     "crater80N_hmat.vf": {
         "config": "examples/validation/baseline_crater80N_gputhermal.yaml",

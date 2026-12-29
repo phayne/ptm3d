@@ -329,7 +329,7 @@ another's coverage costs wall-clock time and buys nothing.
 
 | Arm | Config | What only this arm covers |
 |---|---|---|
-| `moon_crater80N_coupled_cpu` | `examples/tutorial04_crater80N_coupled.yaml` | CPU thermal, H-matrix view factors, CPU two-band radiosity, the coupling loop |
+| `moon_crater80N_coupled_cpu` | `examples/validation/baseline_crater80N_coupled_cpu.yaml` | CPU thermal, H-matrix view factors, CPU two-band radiosity, the coupling loop |
 | `moon_crater80N_vfbuild_sparse` | `examples/validation/baseline_crater80N_vfbuild_sparse.yaml` | The sparse view-factor builder, matrix built not loaded; the only arm that can see a change to the near-field estimator |
 | `moon_crater80N_vfbuild_hmatrix` | `examples/validation/baseline_crater80N_vfbuild_hmatrix.yaml` | The H-matrix builder, matrix built not loaded, including its ACA low-rank compression |
 | `moon_crater80N_radoff_cpu` | `examples/tutorial04_crater80N_radoff.yaml` | Illumination plus CPU thermal with radiation disabled |
@@ -409,9 +409,17 @@ The two `examples/validation/` configs are not variants for variety's sake:
   `equilibration_samples_per_diurnal_cycle: 24`, which makes the equilibration
   cadence differ from the output cadence and the run two-phase. That is the
   only shape in which the 2026-08-15 `rad-skip-eq` and `rad-select-window`
-  defaults are active. On `tutorial04_crater80N_coupled.yaml` both print
-  `STOOD DOWN`, so a suite built on the tutorial config alone would bless
-  nothing about the defaults it claims to cover.
+  defaults are active. On `baseline_crater80N_coupled_cpu.yaml` both print
+  `STOOD DOWN`, so a suite built on that config alone would bless nothing
+  about the defaults it claims to cover.
+- `baseline_crater80N_coupled_cpu.yaml` holds the physics that the
+  `moon_crater80N_coupled_cpu` arm ran when its config was
+  `examples/tutorial04_crater80N_coupled.yaml`, H-matrix view factors
+  included. The tutorial now uses the standard sparse view factors, and the
+  arm keeps its own copy so that it still covers the H-matrix load path. A
+  manifest cut before the move records the tutorial path, and `verify --repo`
+  reports that config as changed; point the manifest at the new path and its
+  md5 (the keys and values are the same), or re-cut the arm.
 - `baseline_crater80N_radgpu.yaml` sets `use_hmatrix: false`, because the GPU
   radiosity solver refuses an H-matrix operator and silently falls back to the
   CPU. With an H-matrix, `--rad-gpu-devices 4` runs exactly the same CPU code as

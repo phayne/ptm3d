@@ -6,7 +6,7 @@
 (radiation exchange on)
 **Data:** `data/meshes/lunar_crater_80N.ply`, a bowl-shaped crater at 80°N with 12,800 faces about
 29 m across, included in the repository
-**Time:** about 15 seconds and 40 seconds on four cores, under 1 GB of memory
+**Time:** about 10 seconds and 3.5 minutes on four cores, under 1.5 GB of memory
 
 ## Indirect heating of a shadowed floor
 
@@ -45,17 +45,24 @@ together, and confirm that the log reports each one as `(applied)`. They are des
 In the run with radiation exchange, look for these lines.
 
 ```
-Building H-matrix view factor for 12800 faces...
-H-matrix saved to .../output/tutorial04_crater80N.vf (36341754 bytes)
+Using sparse view factor matrix...
+    Faces at maximum (100000): 0
+Saved view factors to: .../output/tutorial04_crater80N_sparse.vf
 [Radiosity] View-factor row sums Σ_j F_ij: max=0.1, mean=0.0 (0/12800 rows > 1 renormalized for energy conservation)
 --- Radiation Iteration 3 ---
-  Converged on max-temperature criterion (0.77 K < 2.00 K)
+  Converged on max-temperature criterion (0.91 K < 2.00 K)
 ```
 
-The sum of the view factors from one face to all others is well below 1, because a face in this
-open crater sees mostly sky. The coupling between radiosity and temperature converges in three
-iterations. The view factors are saved in `output/tutorial04_crater80N.vf`, and a second run
-loads them (`Loaded view factors from: ...`) instead of computing them again.
+The view factors are computed with the standard sparse method, the default. The configuration
+sets `radiation.max_neighbors` to 100,000, more than the number of faces, so that no face's
+partners are cut, and the log confirms it with `Faces at maximum (100000): 0`. With the default
+limit of 500 partners, about 70% of the faces of this crater reach the limit, the distant sunlit
+wall drops out of their view, and the shadowed floor comes out about 17 K too cold on average
+([radiation-exchange.md](../radiation-exchange.md)). The sum of the view factors from one face to
+all others is well below 1, because a face in this open crater sees mostly sky. The coupling
+between radiosity and temperature converges in three iterations. The view factors are saved in
+`output/tutorial04_crater80N_sparse.vf` (about 70 MB), and a second run loads them
+(`Loaded view factors from: ...`) instead of computing them again.
 
 In a run with radiation exchange, the spin-up already includes an estimate of the indirect flux
 on each face. The log announces this with a line beginning `[eq-seed]`.
@@ -94,9 +101,9 @@ The expected output is below.
 
 ```
 shadowed faces: 1423 of 12800
-temperature_min: shadowed mean 24.4 K -> 64.1 K | largest change +40.5 K | median over all faces +0.48 K
-temperature_avg: shadowed mean 24.7 K -> 103.4 K | largest change +80.6 K | median over all faces +0.19 K
-temperature_max: shadowed mean 26.1 K -> 155.4 K | largest change +132.7 K | median over all faces +0.02 K
+temperature_min: shadowed mean 24.4 K -> 63.5 K | largest change +40.2 K | median over all faces +0.48 K
+temperature_avg: shadowed mean 24.6 K -> 102.2 K | largest change +79.3 K | median over all faces +0.19 K
+temperature_max: shadowed mean 26.1 K -> 153.9 K | largest change +131.1 K | median over all faces +0.02 K
 ```
 
 Without radiation exchange the shadowed faces stay near the geothermal floor of 24 K, the
@@ -169,7 +176,7 @@ print(f"coldest floor face {floor}: mean {t_off[floor]:.1f} K without exchange, 
 ```
 
 ```
-coldest floor face 4097: mean 24.0 K without exchange, 104.0 K with exchange
+coldest floor face 4097: mean 24.0 K without exchange, 102.8 K with exchange
 ```
 
 ![Mean temperature of the crater with and without radiation exchange, and the difference](images/02_crater_mean_temperature.png)
@@ -189,8 +196,8 @@ from the rest of the crater is small compared with direct sunlight.
 ## Going further
 
 - Read the two indirect bands ([tutorial 3](03_outputs.md)). Over the shadowed faces the median
-  peak of scattered sunlight is 4.5 W m<sup>-2</sup> and of infrared from other faces
-  28.7 W m<sup>-2</sup>. The thermal emission of the warm rim, not scattered sunlight, heats this
+  peak of scattered sunlight is 4.4 W m<sup>-2</sup> and of infrared from other faces
+  27.7 W m<sup>-2</sup>. The thermal emission of the warm rim, not scattered sunlight, heats this
   crater floor.
 - Run the same crater at 85°N, `data/meshes/lunar_crater_85N.ply`, which is colder and more
   shadowed.

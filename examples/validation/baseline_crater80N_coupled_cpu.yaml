@@ -1,0 +1,69 @@
+# PTM3D validation baseline arm: CPU thermal, H-matrix view factors, CPU
+# two-band radiosity and the coupling loop.
+#
+# Part of the byte-identity regression suite (docs/dev/validation-baselines.md,
+# section 3, arm moon_crater80N_coupled_cpu). The crater, the forcing and the
+# thermal settings are those of examples/tutorial04_crater80N_coupled.yaml; the
+# view factors are an H-matrix, so that the suite covers the H-matrix load path.
+# Do not use this file as a template for a new run: the H-matrix is not the
+# standard view-factor method, and the engine says so in the log.
+#
+# The suite driver overrides --output and --rad-view-factor-file, and the arm
+# LOADS a prebuilt H-matrix file (scripts/validation_arms.json, input
+# crater80N_coupled.vf), so the arm is inert to a change in the view-factor
+# builders; the two vfbuild arms cover those. Run from the repository root:
+#   ./build/bin/ptm_thermal_sim \
+#       --config examples/validation/baseline_crater80N_coupled_cpu.yaml
+
+engine_env:
+  PTM_ILLUM_TRUE_NORMALS: '1'
+  PTM_ILLUM_RISE_EPS: '1'
+  PTM_ILLUM_RISE_KEPS: '0.2'
+  PTM_ILLUM_RISE_HABS: '0'
+  PTM_ILLUM_SEAL_HOLES: '1'
+
+simulation:
+  start_time: '2026-04-05T00:00:00'
+  duration_days: 29.53
+  timesteps: 118                 # ~6 h cadence over one lunation
+  body: Moon
+mesh:
+  import_file: data/meshes/lunar_crater_80N.ply   # 12,800 faces, shipped with the repo
+  scale_factor: 1.0
+  use_topographic: false
+thermal:
+  run_thermal_mesh: true
+  threads: 0
+  equilibration_orbits: 8.0     # integrated diurnal cycles of spin-up
+  equilibration_samples_per_diurnal_cycle: 48
+  equilibration_steps_per_day: -1.0
+  use_gpu: false
+  compute_statistics: true
+  enable_shadow_flux: false
+  crater_dd_ratio: 8.0
+  geothermal_heat_flow: -1.0
+thermophysical:
+  use_default_albedo: true
+  incidence_angle_albedo: true
+radiation:
+  enabled: true
+  use_gpu: false
+  use_hmatrix: true
+  use_aca: true
+  aca_tolerance: 0.001
+  hmatrix_threads: 0
+  # Resolves relative to this file's directory, like the other validation arms
+  view_factor_file: ../../output/validation_baseline/crater80N_coupled.vf
+  max_coupling_iterations: 5
+  coupling_temp_threshold: 2.0
+  coupling_flux_threshold: 0.1
+  coupling_face_fraction: 0.01
+illumination:
+  include_primary_reflection: true
+  use_batch_processing: true
+  use_albedo_map: false
+output:
+  directory: output/validation_baseline/crater80N_coupled_cpu
+  format: binary
+advanced:
+  verbose: false

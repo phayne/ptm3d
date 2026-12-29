@@ -12,7 +12,7 @@
   "inputs": {
     "crater80N_coupled.vf": {
       "consumed_by": ["moon_crater80N_coupled_cpu"],
-      "config": "examples/tutorial04_crater80N_coupled.yaml",
+      "config": "examples/validation/baseline_crater80N_coupled_cpu.yaml",
       "args": ["--rad-view-factor-file", "{self}"],
       "note": "H-matrix, built once and then LOADED by the arm, so the arm is inert to a view-factor change (that is what the two vfbuild arms are for)."
     },
@@ -32,7 +32,7 @@
   "arms": {
     "moon_crater80N_coupled_cpu": {
       "group": "cpu",
-      "config": "examples/tutorial04_crater80N_coupled.yaml",
+      "config": "examples/validation/baseline_crater80N_coupled_cpu.yaml",
       "args": ["--rad-view-factor-file", "{input:crater80N_coupled.vf}"],
       "covers": "CPU thermal, H-matrix view factors, CPU two-band radiosity, the coupling loop",
       "log_must_match": ["Loaded view factors from:"],

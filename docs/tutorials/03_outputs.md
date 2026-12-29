@@ -97,7 +97,7 @@ flux is divided by its origin.
 The two add up to the indirect flux used in the thermal calculation. Their ratio shows what
 heats a face. Scattered sunlight is important near sunlit walls at midday, and thermal infrared
 dominates in deep shadow and at night. On the shadowed floor of the tutorial 2 crater the median
-peak is 4.5 W m<sup>-2</sup> of scattered sunlight and 28.7 W m<sup>-2</sup> of infrared, so the
+peak is 4.4 W m<sup>-2</sup> of scattered sunlight and 27.7 W m<sup>-2</sup> of infrared, so the
 warm rim's emission, not scattered sunlight, heats the floor.
 
 ## Time steps
