@@ -383,7 +383,7 @@ def test_script_round_trip_with_edits():
     assert "with_edits" not in setup.script()
 
 
-# --- round 2 (Fermi review of d5dd2f5) -----------------------------------------------
+# --- what an edit invalidates, and the locks of round 2 -------------------------------
 
 # Words a header line uses to claim that something was measured for this config. A line
 # that holds one must also say NOT TESTED once a key that can change temperatures is edited.
@@ -419,6 +419,8 @@ def test_header_never_claims_tested_after_a_tested_edit():
         edited = setup.with_edits(edits)
         part = _preset_part(edited.header)
         assert not _claims(edited.header), (edits, _claims(edited.header))
+        # The preset's own spin-up lines are rewritten or dropped, not withdrawn
+        assert not [line for line in part if "withdrawn" in line], part
         assert part[0] == _preset_part(setup.header)[0], "the title line stays"
         spin = [line for line in part if line.startswith("Spin-up")]
         assert len(spin) == 1, (edits, part)
@@ -591,6 +593,7 @@ def test_placeholder_meanings():
     assert meaning("thermophysical.albedo_override", 0.0) == ""
     assert meaning("thermophysical.emissivity_override", 0.0) == "the body's value"
     assert meaning("output.format", "binary") == ""
+    assert meaning("thermal.geothermal_heat_flow", False) == "", "a bool is not a number"
     # Every number key with a negative default has a stated meaning or a reason it has none
     for key, spec in SPECS.items():
         d = spec.default
@@ -619,6 +622,15 @@ def test_hex_refused_for_float_keys():
             continue
         raise AssertionError(f"accepted {text}")
     assert config.read_value(float_key, "16") == 16.0
+    # A value given as text without YAML (text=False) is refused the same way
+    for call in (lambda: config.engine_value(float_key, "0x10"),
+                 lambda: base().with_edits({float_key: "0x10"})):
+        try:
+            call()
+        except (ValueError, presets.PresetError) as exc:
+            assert "hexadecimal" in str(exc), str(exc)
+        else:
+            raise AssertionError("hexadecimal text accepted without YAML")
     assert config.read_value("thermal.thermal_m", "0x10") == 16, "an integer key reads hex"
 
 
@@ -663,7 +675,9 @@ def test_lead_in_keys_locked_when_the_preset_writes_them():
 
 
 def test_model_type_place():
-    """PTM-1394: a model type says whether it is put at a place on the body (build's where)."""
+    """A model type says whether it is put at a place on the body (build's where)."""
+    planted = dataclasses.replace(presets.model_types()[0], id="planted_type")
+    assert planted.place() == {"syntax": "LAT,LON", "text": planted.place()["text"]}
     for mt in presets.model_types():
         place = mt.place()
         if mt.id == presets.GLOBAL_BODY:

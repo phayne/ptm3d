@@ -1015,7 +1015,7 @@ class Setup:
                 shown = ", ".join(f"{k}: {config._scalar(applied[k])}" for k in albedo)
                 out.append(f"Albedo: edited in the Advanced editor ({shown}), {_NOT_TESTED}: the "
                            f"preset's spin-up length was measured with {law.group('law')}.")
-            elif law and not named:
+            elif law:
                 out.append(line)
             elif lead:
                 out.append(f"The run starts {lead.group('days')} days before your window (the "
@@ -1835,8 +1835,7 @@ def _is_start_time(value: Any) -> bool:
 
 def _is_spinup_key(key: str) -> bool:
     """True for a key that sets the spin-up (:data:`_SPINUP_KEYS`, or a thermal key named like one)."""
-    return key in _SPINUP_KEYS or (key.startswith(_SPINUP_PREFIXES)
-                                   and key not in _SPINUP_ALLOWED)
+    return key in _SPINUP_KEYS or key.startswith(_SPINUP_PREFIXES)
 
 
 def _exempt(key: str) -> str:

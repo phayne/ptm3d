@@ -1068,7 +1068,7 @@ def test_advanced_page_wiring(tmp):
 
 
 def test_where_comes_from_the_model_type(tmp):
-    """PTM-1394: the page asks for a place when the model type is put at one, and passes it on."""
+    """The page asks for a place when the model type is put at one, and passes it on."""
     server, root, _ = start(tmp)
     seen = []
     real_build = presets.build
@@ -1080,6 +1080,15 @@ def test_where_comes_from_the_model_type(tmp):
         status, got = call(server, "/api/presets")
         for mt_json, mt in zip(got["model_types"], presets.model_types()):
             assert mt_json["where"] == mt.place(), mt_json["where"]
+        # A model type put at a place: the server sends its description
+        planted = dataclasses.replace(MT, id="planted_type")
+        real_types = presets.model_types
+        newmodel.presets.model_types = lambda body=None: [planted]
+        try:
+            status, got = call(server, "/api/presets")
+            assert got["model_types"][0]["where"] == planted.place() is not None, got
+        finally:
+            newmodel.presets.model_types = real_types
         newmodel.presets.build = recording_build
         # A whole body: where may be left out, or given as ptm takes it
         status, out = call(server, "/api/setup/build", "POST", body=request())
@@ -1122,6 +1131,21 @@ def test_missing_input_blocks_run(tmp):
                            body=dict(body, sha256=got["sha256"]))
         assert status == 409 and "input file missing" in out["error"], out
         assert tree(root) == before, "a refused run writes nothing"
+        # A view-factor file the first run writes is not a missing input
+        real_build = presets.build
+
+        def build_naming_vf(*args, **kwargs):
+            setup = real_build(*args, **kwargs)
+            cfg = json.loads(json.dumps(setup.config))
+            cfg.setdefault("radiation", {})["view_factor_file"] = str(tmp / "first_run.vf")
+            return dataclasses.replace(setup, config=cfg)
+        newmodel.presets.build = build_naming_vf
+        try:
+            status, vf = call(server, "/api/setup/build", "POST", body=request("vf", threads=1))
+            assert status == 200 and not [b for b in vf["run"]["blocked_by"]
+                                          if b.startswith("input file missing")], vf["run"]
+        finally:
+            newmodel.presets.build = real_build
         absent.write_bytes(b"\x00" * 8)
         status, got = call(server, "/api/setup/build", "POST", body=body)
         assert not [b for b in got["run"]["blocked_by"] if b.startswith("input file missing")]
