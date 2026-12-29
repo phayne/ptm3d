@@ -25,7 +25,12 @@ What is checked:
    when an issue is an error, and when the job's folder holds other files;
 6. malformed requests, choices the preset refuses, and requests without the
    token or from another origin are refused;
-7. guard: the page and its server code hold no engine config key, no
+7. the engine binary and working folder are fixed when the server starts,
+   so the review and the job name the same ones; a missing binary is the
+   plan's refusal and blocks Run; a file named relative to the config's
+   folder is shown as not checked rather than with the temporary copy's
+   answer; a launch that does not start is an error, not a silence;
+8. guard: the page and its server code hold no engine config key, no
    preset value or reason, and no preset name: they all come from ``ptm``.
 
 Run directly (no pytest needed)::
@@ -106,14 +111,19 @@ def fake_engine(tmp: Path) -> Path:
     return exe
 
 
-def start(tmp: Path, allow_run: bool = True):
+#: A variable the server gives to every engine it plans or launches.
+ENGINE_VAR = ("PTM_NEWMODEL_TEST", "given-by-the-server")
+
+
+def start(tmp: Path, allow_run: bool = True, exe=True, cwd=True):
     root = tmp / "root"
     root.mkdir(parents=True, exist_ok=True)
-    exe = fake_engine(tmp)
+    exe = fake_engine(tmp) if exe is True else exe
     library = Library(root, depth=4)
     monitor = mstate.Monitor(root, depth=4, library=library,
                              policy=tmp / "no_policy.yaml", settings=tmp / "no_settings.yaml")
-    model = newmodel.NewModel(root, exe=exe, cwd=tmp, allow_run=allow_run)
+    model = newmodel.NewModel(root, exe=exe, cwd=tmp if cwd is True else cwd,
+                              env=dict([ENGINE_VAR]), allow_run=allow_run)
     server = MonitorServer(library, monitor, port=0, interval_s=0.2, newmodel=model)
     server.log_failures = False
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -139,6 +149,7 @@ def call(server, path, method="GET", token=True, body=None, headers=None, raw=No
     response = conn.getresponse()
     out = response.read()
     conn.close()
+    call.last_headers = dict(response.getheaders())
     return response.status, (json.loads(out) if out[:1] in (b"{", b"[") else out)
 
 
@@ -172,6 +183,9 @@ def test_presets_and_schema_are_ptm(tmp):
             assert mt_json["title"] == mt.title and mt_json["summary"] == mt.summary
             assert [b["name"] for b in mt_json["bodies"]] == list(mt.bodies)
             assert set(mt_json["choices"]) == set(mt.choices) - set(newmodel.JOB_CHOICES)
+            fields = {f.name for f in dataclasses.fields(presets.WindowOption)}
+            assert mt_json["window_choices"] and \
+                set(mt_json["window_choices"]) == set(mt_json["choices"]) & fields
             for b in mt_json["bodies"]:
                 assert b["defaults"] == mt.defaults(b["name"])
                 assert b["windows"] == [dataclasses.asdict(w) for w in mt.windows(b["name"])]
@@ -223,7 +237,8 @@ def test_review_equals_presets_plan_and_estimate(tmp):
         folder.mkdir()
         (folder / newmodel.CONFIG_NAME).write_text(text)
         planned = jobs.plan(folder / newmodel.CONFIG_NAME, folder / newmodel.RUN_FOLDER,
-                            exe=exe, cwd=tmp)
+                            exe=exe, cwd=tmp, env=dict([ENGINE_VAR]))
+        assert got["plan"]["record"]["environment"]["passed"][ENGINE_VAR[0]] == ENGINE_VAR[1]
         assert got["plan"] == json.loads(json.dumps(planned.as_dict())), "review plan differs"
         assert got["plan"]["command"] == planned.command()
         assert got["plan"]["record"]["engine"]["md5"] == hashlib.md5(exe.read_bytes()).hexdigest()
@@ -234,7 +249,12 @@ def test_review_equals_presets_plan_and_estimate(tmp):
         # The same folder holding just this config can still be used ...
         status, again = call(server, "/api/setup/build", "POST", body=request(name, threads=2))
         assert again["run"]["possible"], again["run"]
-        # ... a folder holding anything else cannot
+        # ... a folder holding the config with other bytes cannot
+        (folder / newmodel.CONFIG_NAME).write_text(text + "# edited\n")
+        status, again = call(server, "/api/setup/build", "POST", body=request(name, threads=2))
+        assert not again["run"]["possible"] and "already holds files" in again["run"]["blocked_by"][0]
+        (folder / newmodel.CONFIG_NAME).write_text(text)
+        # ... nor a folder holding anything else
         (folder / "other.txt").write_text("x")
         status, again = call(server, "/api/setup/build", "POST", body=request(name, threads=2))
         assert not again["run"]["possible"] and "already holds files" in again["run"]["blocked_by"][0]
@@ -254,7 +274,9 @@ def test_script_writes_the_same_bytes(tmp):
         script.write_text(got["script"])
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp),
                "PYTHONPATH": str(REPO_ROOT / "src" / "python")}
-        proc = subprocess.run([sys.executable, "-B", str(script)], cwd=str(tmp),
+        elsewhere = tmp / "elsewhere"
+        elsewhere.mkdir()
+        proc = subprocess.run([sys.executable, "-B", str(script)], cwd=str(elsewhere),
                               env=env, capture_output=True, text=True, timeout=120)
         assert proc.returncode == 0, proc.stderr
         written = (root / "scripted" / newmodel.CONFIG_NAME).read_bytes()
@@ -326,6 +348,17 @@ def test_run_refusals_write_nothing(tmp):
         assert status == 409 and "SHA-256 mismatch" in out["error"], out
         status, out = call(server, "/api/setup/submit", "POST", body=dict(good, sha256="0" * 64))
         assert status == 409, out
+        status, out = call(server, "/api/setup/submit", "POST", body=dict(good, sha256="xyz"))
+        assert status == 400 and "sha256" in out["error"], out
+        # The folder holds the config with other bytes
+        (root / "refused").mkdir()
+        (root / "refused" / newmodel.CONFIG_NAME).write_text(got["yaml"] + "# edited\n")
+        before_edit = tree(root)
+        status, out = call(server, "/api/setup/submit", "POST", body=good)
+        assert status == 409 and "already holds files" in out["error"], out
+        assert tree(root) == before_edit
+        (root / "refused" / newmodel.CONFIG_NAME).unlink()
+        (root / "refused").rmdir()
         # No sha256, or no name
         status, out = call(server, "/api/setup/submit", "POST", body=request("refused", threads=1))
         assert status == 400, out
@@ -574,6 +607,94 @@ def test_guard_no_engine_or_preset_literals(tmp):
         probe.write_text(planted + "\n")
         found = scan([probe], dotted, leaves, numbers, texts)
         assert any(w.startswith(kind) for _, _, w in found), (planted, found)
+
+
+def test_preset_issues_refusals_and_engine(tmp):
+    """Preset warnings reach the review; a plan refusal blocks Run; the engine is fixed at start."""
+    server, root, exe = start(tmp)
+    try:
+        # A custom window with an output step longer than the cadence: the preset's warning
+        days = next(w.duration_days for w in MT.windows(BODY) if w.duration_days is not None)
+        body = {"model_type": MT.id, "body": BODY, "window": next(
+            w.kind for w in MT.windows(BODY) if w.offered and w.duration_days is None),
+            "choices": {"resolution": LEVEL, "duration_days": days, "timesteps": 1}}
+        status, got = call(server, "/api/setup/build", "POST", body=body)
+        assert status == 200, got
+        setup = presets.build(body["model_type"], body=BODY, window=body["window"],
+                              choices=body["choices"])
+        assert setup.issues and got["issues"] == [dataclasses.asdict(i) for i in setup.issues]
+        assert got["run"]["possible"], "a warning does not block Run"
+        # A launch that does not start in time is reported, not hidden
+        real_submit = jobs.submit
+
+        def never_starts(*args, **kwargs):
+            raise RuntimeError("the supervisor wrote no heartbeat (planted)")
+        newmodel.jobs.submit = never_starts
+        try:
+            status, out = call(server, "/api/setup/submit", "POST",
+                               body=dict(body, name="slow", sha256=got["sha256"]))
+            assert status == 500 and "did not start" in out["error"], out
+        finally:
+            newmodel.jobs.submit = real_submit
+        # A refused request closes its connection (its body may be unread)
+        status, _ = call(server, "/api/setup/build", "POST", token="wrong", body=body)
+        assert status == 401 and call.last_headers.get("Connection") == "close"
+    finally:
+        stop_server(server)
+
+    # No engine binary: the plan refuses, the review says so and Run is blocked
+    (tmp / "noexe").mkdir()
+    server, root, _ = start(tmp / "noexe", exe=tmp / "noexe" / "missing_engine")
+    try:
+        status, got = call(server, "/api/setup/build", "POST", body=request("x", threads=1))
+        assert status == 200 and not got["run"]["possible"], got["run"]
+        assert any(b.startswith("engine:") for b in got["run"]["blocked_by"]), got["run"]
+        assert got["plan"]["command"] is None
+    finally:
+        stop_server(server)
+
+    # No working folder given: it is found once, at start, and the review and the job use it
+    (tmp / "nocwd").mkdir()
+    server, root, exe = start(tmp / "nocwd", cwd=None)
+    try:
+        cwd = server.newmodel.cwd
+        assert cwd is not None and cwd.is_dir()
+        status, got = call(server, "/api/setup/build", "POST", body=request("c", threads=1))
+        assert got["plan"]["record"]["cwd"] == str(cwd)
+        status, launched = call(server, "/api/setup/submit", "POST",
+                                body=dict(request("c", threads=1), sha256=got["sha256"]))
+        assert status == 202, launched
+        run_dir = root / "c" / newmodel.RUN_FOLDER
+        wait_state(run_dir, ("DONE", "FAILED", "LOST"))
+        assert jobs.Job(run_dir).record["cwd"] == str(cwd)
+    finally:
+        stop_server(server)
+
+
+def test_input_relative_to_the_config_is_not_claimed_checked(tmp):
+    """A file named relative to the config's folder cannot be checked before the folder exists."""
+    server, root, exe = start(tmp)
+    real_build = presets.build
+    view = "radiation.view_factor_file"
+
+    # The view-factor file is the input the engine reads relative to the config's folder
+    def build_naming_vf(*args, **kwargs):
+        setup = real_build(*args, **kwargs)
+        cfg = json.loads(json.dumps(setup.config))
+        section, leaf = view.split(".", 1)
+        cfg.setdefault(section, {})[leaf] = "vf.bin"
+        return dataclasses.replace(setup, config=cfg)
+    newmodel.presets.build = build_naming_vf
+    try:
+        status, got = call(server, "/api/setup/build", "POST", body=request("rel", threads=1))
+        assert status == 200, got
+        entry = next(e for e in got["plan"]["record"]["inputs"] if e["key"] == view)
+        assert entry["path"] == str(root / "rel" / "vf.bin"), entry
+        assert entry["status"].startswith("not checked") and "sha256" not in entry, entry
+        assert any(w.startswith(view) for w in got["plan"]["warnings"]), got["plan"]["warnings"]
+    finally:
+        newmodel.presets.build = real_build
+        stop_server(server)
 
 
 def main() -> int:

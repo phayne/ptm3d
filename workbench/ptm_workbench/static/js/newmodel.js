@@ -7,6 +7,8 @@ import { getJson, postJson, takeTokenFromUrl } from './api.js';
 
 const $ = id => document.getElementById(id);
 const POLL_MS = 2000;
+// Polls after which a job the monitor does not list is reported, and polling stops.
+const UNLISTED_POLLS = 30;
 
 let presets = null;              // GET /api/presets
 let pick = { body: null, type: null, window: null };
@@ -14,6 +16,8 @@ let review = null;               // the last POST /api/setup/build answer
 let reviewedRequest = null;      // the request that answer was built from
 let job = null;                  // the job launched from this page
 let pollTimer = null;
+let unlisted = 0;                // polls in a row that did not find the job
+let suggested = null;            // the job name the server chose, never sent back on a new review
 
 // --- small helpers ------------------------------------------------------------
 
@@ -202,7 +206,8 @@ function currentRequest() {
   }
   const request = { model_type: pick.type, body: pick.body, window: pick.window, choices };
   const name = $('job-name').value.trim();
-  if (name) request.name = name;
+  // A name the server chose for an earlier review is chosen again, for these choices
+  if (name && name !== suggested) request.name = name;
   return request;
 }
 
@@ -220,7 +225,10 @@ async function doReview(event) {
     return;
   }
   reviewedRequest = Object.assign({}, request, { name: review.name });
-  if (!$('job-name').value.trim()) $('job-name').value = review.name;
+  if (request.name === undefined) {
+    $('job-name').value = review.name;
+    suggested = review.name;
+  }
   renderReview(review);
 }
 
@@ -361,6 +369,7 @@ async function doRun() {
   $('job').hidden = false;
   $('job-name-shown').textContent = job.name;
   showJob({ state: job.state, reason: 'launched' });
+  unlisted = 0;
   poll();
 }
 
@@ -383,9 +392,24 @@ async function poll() {
   try {
     const snap = await getJson('/api/monitor');
     const item = snap.jobs.find(j => j.id === job.id);
-    if (item) showJob(item);
-    else showJob({ state: null, reason: 'not listed by the monitor yet' });
-    if (item && item.state && ['DONE', 'FAILED', 'LOST'].includes(item.state) && (item.state !== 'DONE' || item.run_link)) return;
+    if (item) {
+      unlisted = 0;
+      showJob(item);
+      // Final: FAILED and LOST, and DONE once the run is linked or the monitor says why not.
+      // EXITED is not final: the output checks are still to be written.
+      if (item.state === 'FAILED' || item.state === 'LOST') return;
+      if (item.state === 'DONE' && (item.run_link || item.run_note)) {
+        if (!item.run_link) $('job-reason').textContent += `. Run page: ${item.run_note}`;
+        return;
+      }
+    } else {
+      unlisted += 1;
+      if (unlisted >= UNLISTED_POLLS) {
+        showJob({ state: null, reason: `The monitor does not list this job (searched ${snap.depth} levels below its root); it is in ${job.name}. Polling stopped.` });
+        return;
+      }
+      showJob({ state: null, reason: 'not listed by the monitor yet' });
+    }
   } catch (error) {
     showAlert(error);
   }

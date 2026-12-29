@@ -128,7 +128,7 @@ lists the job and, once it is DONE from its completion record, links its
 run. A run needs the server started with `--allow-run`; without it the page
 reviews only. `--engine` and `--engine-cwd` choose the engine binary and
 its working folder (default: as `ptm.run.resolve_engine` finds them). A
-run is refused when the config built from the choices no longer has the
+run is refused when the config built from the choices does not have the
 SHA-256 the page showed, when an issue is an error, or when the folder
 already holds other files.
 

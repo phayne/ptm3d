@@ -16,11 +16,14 @@ A job set up here lives in a folder of its own under the server's root,
 (the job's output folder), like a campaign cell. The monitor lists it, and
 the Runs page opens its run when it is DONE.
 
-The review is planned against a copy of the config in a temporary folder,
-since nothing is written under the root before the user asks to run; the
-config path in the plan is then the one the config will have. Input files
-named relative to the config's folder would be resolved from that copy: a
-global body names none.
+The engine binary and its working folder are fixed when the server starts
+(given, or found by :func:`ptm.run.resolve_engine` for a config under the
+root), so the review and the launch use the same ones. The review is planned
+against a copy of the config in a temporary folder, since nothing is written
+under the root before the user asks to run; the config path in the plan is
+then the one the config will have. An input file named relative to the
+config's folder cannot be checked from that copy: the review says so, and
+the launch checks it (a global body names none).
 
 The review and the job record carry absolute paths (the command, the
 working folder, the environment): they are what the user is about to run,
@@ -42,6 +45,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 import ptm
 from ptm import config as ptm_config
 from ptm import jobs, presets
+from ptm import run as engine_run
 
 from .library import _run_id
 
@@ -57,7 +61,7 @@ RUN_FOLDER = "run"
 #: engine by ptm.jobs.submit with --output, so the page asks for the job's name instead.
 JOB_CHOICES = ("output_directory",)
 
-#: What the page says about the wall time before a run (the ETA rule: measured only).
+#: What the page says about the wall time before a run: it is timed from the run, never predicted.
 WALL_TEXT = "unknown until the first step completes"
 
 #: Seconds a submit waits for the job's supervisor to start the engine.
@@ -102,10 +106,10 @@ class NewModel:
     root : str or pathlib.Path
         Folder the jobs are made in, the server's root.
     exe : str or pathlib.Path, optional
-        Engine binary. None lets :func:`ptm.run.resolve_engine` find it.
+        Engine binary. None: the one :func:`ptm.run.resolve_engine` finds for
+        a config under the root, found once, here.
     cwd : str or pathlib.Path, optional
-        Working folder of the engine. None lets :func:`ptm.run.resolve_engine`
-        choose it.
+        Working folder of the engine. None: as for ``exe``.
     env : mapping, optional
         Variables added to the engine's environment (:func:`ptm.jobs.submit`).
     allow_run : bool, optional
@@ -115,8 +119,14 @@ class NewModel:
     def __init__(self, root, exe=None, cwd=None, env: Optional[Mapping[str, str]] = None,
                  allow_run: bool = False):
         self.root = Path(root).expanduser().resolve()
-        self.exe = None if exe is None else Path(exe).expanduser().resolve()
-        self.cwd = None if cwd is None else Path(cwd).expanduser().resolve()
+        # Found once, so that every review and launch names the same engine and folder; a
+        # binary that is not found is the plan's refusal, shown on every review
+        try:
+            self.exe, self.cwd = engine_run.resolve_engine(exe=exe, cwd=cwd,
+                                                           config=self.root / CONFIG_NAME)
+        except FileNotFoundError:
+            self.exe = None if exe is None else Path(exe).expanduser().resolve()
+            self.cwd = None if cwd is None else Path(cwd).expanduser().resolve()
         self.env = dict(env or {})
         self.allow_run = bool(allow_run)
         self._lock = threading.Lock()
@@ -182,7 +192,8 @@ class NewModel:
 
     # --- review --------------------------------------------------------------------------
 
-    def _parse(self, body: Any, submit: bool) -> Tuple[str, str, str, Dict[str, Any], Optional[str]]:
+    def _parse(self, body: Any,
+               submit: bool) -> Tuple[str, str, str, Dict[str, Any], Optional[str]]:
         if not isinstance(body, dict):
             raise SetupError(400, "a setup request is a JSON object")
         unknown = sorted(set(body) - set(_REQUEST_KEYS))
@@ -230,14 +241,23 @@ class NewModel:
         with tempfile.TemporaryDirectory(prefix="ptm_setup_") as tmp:
             copy = Path(tmp) / config_path.parent.name / config_path.name
             copy.parent.mkdir()
-            copy.write_text(text)
+            copy.write_bytes(text.encode("utf-8"))
             planned = jobs.plan(copy, run_dir, exe=self.exe, cwd=self.cwd, env=self.env)
-            where = str(copy.resolve())
+            where = copy.resolve()
         record = planned.record
         if "argv" in record:
-            record["argv"] = [str(config_path) if a == where else a for a in record["argv"]]
+            record["argv"] = [str(config_path) if a == str(where) else a for a in record["argv"]]
         if "config" in record:
             record["config"]["path"] = str(config_path)
+        for entry in record.get("inputs", []):
+            path = Path(entry.get("path", ""))
+            if path == where.parent or where.parent in path.parents:
+                # Resolved against the copy's folder: say so rather than show the copy's answer
+                entry["path"] = str(config_path.parent / path.relative_to(where.parent))
+                entry["status"] = ("not checked: relative to the config's folder, which is "
+                                   "made at Run")
+                planned.warnings.append(f"{entry['key']} names a file relative to the config's "
+                                        f"folder; the review cannot check it, the launch does")
         planned.config = config_path
         return planned
 
@@ -319,7 +339,8 @@ class NewModel:
         env = dict(sorted(self.env.items()))
         return (f"# Make the job's folder, then write the config into it as the page would.\n"
                 + "import pathlib\n"
-                + f"pathlib.Path({str(config_path.parent)!r}).mkdir(parents=True, exist_ok=True)\n\n"
+                + f"pathlib.Path({str(config_path.parent)!r})"
+                + ".mkdir(parents=True, exist_ok=True)\n\n"
                 + setup.script(str(config_path))
                 + "\nimport ptm.jobs\n\n"
                 + f"plan = ptm.jobs.plan({str(config_path)!r}, {str(run_dir)!r},\n"
@@ -412,6 +433,9 @@ class NewModel:
             except (jobs.JobRefused, FileNotFoundError) as exc:
                 raise SetupError(409, f"ptm.jobs.submit refused the job: {exc} The config "
                                       f"stays in {name}/{CONFIG_NAME}.") from None
+            except RuntimeError as exc:
+                # The supervisor did not start in time; ptm.jobs keeps the folder as it is
+                raise SetupError(500, f"The job was written but did not start: {exc}") from None
         record = job.record or {}
         relative = f"{name}/{RUN_FOLDER}"
         return {"name": relative, "id": _run_id(relative), "job_id": record.get("job_id"),

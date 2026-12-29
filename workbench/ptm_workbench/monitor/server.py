@@ -244,6 +244,9 @@ class MonitorHandler(Handler):
 
     def _setup_post(self, action: str) -> None:
         """Review a setup, or write and launch a reviewed one (ptm_workbench.newmodel)."""
+        # A request refused before its body is read leaves the body unread, so the
+        # connection carries no other request (as for the stop endpoint)
+        self.close_connection = True
         self._started = False
         try:
             self._check_access(api=True)
@@ -255,10 +258,11 @@ class MonitorHandler(Handler):
             self.server.invalidate()
             self._json(result, 202)
         except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True
-        except HTTPError as exc:
-            self._error(exc.status, exc.message)
-        except SetupError as exc:
-            self._error(exc.status, exc.message)
+            pass
         except Exception as exc:                                       # noqa: BLE001
-            self._error(500, f"{type(exc).__name__}: {exc}")
+            if self._started:
+                return              # the reply is out: no second one on this connection
+            if isinstance(exc, (HTTPError, SetupError)):
+                self._error(exc.status, exc.message)
+            else:
+                self._error(500, f"{type(exc).__name__}: {exc}")
