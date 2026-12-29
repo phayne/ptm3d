@@ -1,0 +1,33 @@
+/* New-model page. The page scrolls as a document. */
+
+html, body { height: auto; min-height: 100%; }
+.newmodel { flex: 1; overflow: visible; max-width: 1200px; }
+.step { margin: 0 0 18px; }
+.step h3 { font-family: var(--serif); font-weight: normal; font-size: 15px; margin: 16px 0 4px; }
+.options { display: flex; flex-wrap: wrap; gap: 8px; }
+.option { text-align: left; border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; background: var(--bg); max-width: 380px; }
+.option .oname { font-family: var(--serif); font-size: 15px; display: block; }
+.option .odetail { font-size: 12px; color: var(--muted); display: block; }
+.option.on { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: -1px; }
+.option:disabled { cursor: default; color: var(--muted); border-style: dashed; }
+.option:disabled .oname { color: var(--muted); }
+.choices .choice { display: grid; grid-template-columns: 11em 16em 1fr; gap: 10px; align-items: baseline; margin: 4px 0; }
+.choices .cname { font-family: var(--serif); font-size: 15px; }
+.choices button { margin-top: 8px; }
+.code { font: 12px/1.4 ui-monospace, Menlo, monospace; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; overflow-x: auto; white-space: pre; max-height: 360px; user-select: text; margin: 4px 0; }
+#command { white-space: pre-wrap; word-break: break-all; }
+.table td.val { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+.table td.key { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
+.table td .doc { display: block; color: var(--muted); font-size: 11.5px; }
+.sev-error { color: var(--alert-fg); background: var(--alert-bg); font-weight: 600; padding: 0 4px; border-radius: 3px; }
+.sev-warning { color: var(--warn); font-weight: 600; }
+.refusals { padding-left: 18px; }
+.refusals li { color: var(--warn); }
+.facts { margin: 0 0 4px; }
+button.primary { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+button:disabled { color: var(--muted); cursor: default; border-color: var(--line); }
+.jname { font-family: var(--serif); font-size: 15px; }
+.state { font-weight: 600; margin-left: 8px; }
+.why { color: var(--muted); font-size: 12.5px; }
+#job-run { margin-left: 12px; }
+.changed td.val { white-space: nowrap; word-break: normal; }

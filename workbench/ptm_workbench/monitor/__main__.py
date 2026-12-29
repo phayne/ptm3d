@@ -1,7 +1,10 @@
 """Start the workbench with its monitor page: ``python -m ptm_workbench.monitor --root DIR``.
 
-The server is the workbench's, with the monitor added at ``/monitor``. It
-reads only, unless ``--allow-stop`` is given. It serves until Ctrl-C.
+The server is the workbench's, with the monitor added at ``/monitor`` and
+the New-model page at ``/new``. It reads only, unless ``--allow-stop``
+(stop a job at a boundary) or ``--allow-run`` (launch a job set up on the
+New-model page, in a new folder under the root) is given. It serves until
+Ctrl-C.
 
 The jobs on the hosts listed under ``remote_hosts`` in the user settings
 file are listed too, read only, over ssh in the background
@@ -34,6 +37,15 @@ def _parser() -> argparse.ArgumentParser:
                              "folder directly under the root)")
     parser.add_argument("--allow-stop", action="store_true",
                         help="offer 'stop at boundary' on running jobs (default: read only)")
+    parser.add_argument("--allow-run", action="store_true",
+                        help="let the New-model page launch the job it set up, in a new folder "
+                             "under the root (default: review only)")
+    parser.add_argument("--engine", default=None,
+                        help="engine binary for jobs launched from the New-model page "
+                             "(default: found as ptm.run.resolve_engine finds it)")
+    parser.add_argument("--engine-cwd", default=None,
+                        help="working folder of that engine (default: the repository root "
+                             "ptm.run.resolve_engine finds)")
     parser.add_argument("--disk-floor-gib", type=float, default=None,
                         help="raise an alert when the root's disk has less free space [GiB]; "
                              "default: monitor.disk_floor_gib of the machine policy file")
@@ -62,6 +74,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise SystemExit("--remote-every must be > 0")
     _import_ptm()
     from ..library import Library
+    from ..newmodel import NewModel
     from .server import MonitorServer
     from ptm import remote
 
@@ -82,6 +95,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         monitor = Monitor(args.root, depth=args.depth, floor=floor, library=library,
                           allow_stop=args.allow_stop, notes=problems, policy=policy,
                           settings=settings, remote=watch)
+        newmodel = NewModel(monitor.root, exe=args.engine, cwd=args.engine_cwd,
+                            allow_run=args.allow_run)
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
 
@@ -90,7 +105,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     last_error: Optional[OSError] = None
     for port in ports:
         try:
-            server = MonitorServer(library, monitor, port=port, interval_s=args.interval)
+            server = MonitorServer(library, monitor, port=port, interval_s=args.interval,
+                                   newmodel=newmodel)
             break
         except OSError as exc:
             last_error = exc
@@ -112,6 +128,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Warning: {problem}")
     print("Read only." if not args.allow_stop else
           "Stop at boundary is offered (--allow-stop); each stop asks for confirmation.")
+    print("New model: launches jobs (--allow-run)." if args.allow_run else
+          "New model: review only (--allow-run to launch jobs).")
     print(f"Open this address in Chrome or Safari (it carries the access token):\n  {url}")
     print("Serving on 127.0.0.1 only. Stop with Ctrl-C.", flush=True)
     if args.open:

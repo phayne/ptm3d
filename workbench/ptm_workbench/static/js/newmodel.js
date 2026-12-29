@@ -1,0 +1,426 @@
+// New-model page: body -> model type -> window -> key choices -> review -> run detached.
+// Every body, model type, window, choice, default, value and reason shown here comes from the
+// server (ptm.presets, ptm.config, ptm.jobs.plan, ptm.estimate); this file holds none of them.
+// Data from the server is only ever set as text, never parsed as HTML.
+
+import { getJson, postJson, takeTokenFromUrl } from './api.js';
+
+const $ = id => document.getElementById(id);
+const POLL_MS = 2000;
+
+let presets = null;              // GET /api/presets
+let pick = { body: null, type: null, window: null };
+let review = null;               // the last POST /api/setup/build answer
+let reviewedRequest = null;      // the request that answer was built from
+let job = null;                  // the job launched from this page
+let pollTimer = null;
+
+// --- small helpers ------------------------------------------------------------
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function td(row, text, className) {
+  const cell = el('td', className, text);
+  row.appendChild(cell);
+  return cell;
+}
+
+function showAlert(error) {
+  const box = $('alert');
+  box.textContent = error ? (error.message || String(error)) : '';
+  box.hidden = !error;
+}
+
+// A choice name as a label: words, first letter capital.
+function label(name) {
+  const words = name.replace(/_/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+// A value as the YAML writer would show it, for the tables.
+function shown(value) {
+  if (value === null || value === undefined) return '';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+// The text of a choice field as a JSON value: an integer, a number, or text. The preset checks
+// the type and range and says what it expects.
+function parseChoice(text) {
+  const t = text.trim();
+  if (/^[+-]?\d+$/.test(t)) return parseInt(t, 10);
+  if (/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(t)) return parseFloat(t);
+  return t;
+}
+
+function bytes(n) {
+  if (n === null || n === undefined) return 'unknown';
+  if (n < 1024) return `${n} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return `${v.toFixed(v < 10 ? 2 : 1)} ${units[i]} (${n.toLocaleString('en-US')} bytes)`;
+}
+
+function optionButton(name, detail, on, disabled, onClick) {
+  const b = el('button', 'option' + (on ? ' on' : ''));
+  b.type = 'button';
+  b.setAttribute('role', 'radio');
+  b.setAttribute('aria-checked', on ? 'true' : 'false');
+  b.appendChild(el('span', 'oname', name));
+  if (detail) b.appendChild(el('span', 'odetail', detail));
+  b.disabled = !!disabled;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+// --- choosing -----------------------------------------------------------------
+
+function bodies() {
+  const names = [];
+  for (const mt of presets.model_types) {
+    for (const b of mt.bodies) if (!names.includes(b.name)) names.push(b.name);
+  }
+  return names;
+}
+
+function typesFor(body) {
+  return presets.model_types.filter(mt => mt.bodies.some(b => b.name === body));
+}
+
+function bodyEntry() {
+  const mt = presets.model_types.find(m => m.id === pick.type);
+  return { mt, entry: mt ? mt.bodies.find(b => b.name === pick.body) : null };
+}
+
+function windowEntry() {
+  const { entry } = bodyEntry();
+  return entry ? entry.windows.find(w => w.kind === pick.window) : null;
+}
+
+function clearReview() {
+  review = null;
+  reviewedRequest = null;
+  $('step-review').hidden = true;
+  $('step-run').hidden = true;
+}
+
+function renderBodies() {
+  const box = $('bodies');
+  box.replaceChildren();
+  for (const name of bodies()) {
+    box.appendChild(optionButton(name, null, pick.body === name, false, () => {
+      pick = { body: name, type: null, window: null };
+      const types = typesFor(name);
+      if (types.length === 1) pick.type = types[0].id;
+      render();
+    }));
+  }
+}
+
+function renderTypes() {
+  $('step-type').hidden = !pick.body;
+  const box = $('types');
+  box.replaceChildren();
+  if (!pick.body) return;
+  for (const mt of typesFor(pick.body)) {
+    box.appendChild(optionButton(mt.title, mt.summary, pick.type === mt.id, false, () => {
+      pick.type = mt.id;
+      pick.window = null;
+      render();
+    }));
+  }
+}
+
+function renderWindows() {
+  const { entry } = bodyEntry();
+  $('step-window').hidden = !entry;
+  const box = $('windows');
+  box.replaceChildren();
+  if (!entry) return;
+  for (const w of entry.windows) {
+    const head = w.duration_days === null ? label(w.kind)
+      : `${label(w.kind)}: ${w.duration_days} d, ${w.timesteps} output steps`;
+    const detail = w.offered ? w.reason : `Not offered: ${w.reason}`;
+    const b = optionButton(head, detail, pick.window === w.kind, !w.offered, () => {
+      pick.window = w.kind;
+      render();
+    });
+    b.dataset.window = w.kind;
+    box.appendChild(b);
+  }
+}
+
+function renderChoices() {
+  const { mt, entry } = bodyEntry();
+  const win = windowEntry();
+  $('step-choices').hidden = !win;
+  const box = $('choices');
+  const before = {};
+  for (const input of box.querySelectorAll('input')) before[input.dataset.choice] = input.value;
+  box.replaceChildren();
+  if (!win) return;
+  for (const name of mt.choices) {
+    const setByWindow = mt.window_choices.includes(name) && win[name] !== null;
+    const row = el('label', 'choice');
+    row.appendChild(el('span', 'cname', label(name)));
+    if (setByWindow) {
+      row.appendChild(el('span', 'val', shown(win[name])));
+      row.appendChild(el('span', 'muted small', `set by the ${win.kind} window`));
+    } else {
+      const input = el('input');
+      input.type = 'text';
+      input.spellcheck = false;
+      input.dataset.choice = name;
+      input.value = before[name] || '';
+      const preset = entry.defaults[name];
+      input.placeholder = preset === undefined ? 'preset decides' : shown(preset);
+      row.appendChild(input);
+      row.appendChild(el('span', 'muted small',
+        preset === undefined ? '' : `blank: ${shown(preset)} (preset default)`));
+    }
+    box.appendChild(row);
+  }
+}
+
+function render() {
+  clearReview();
+  renderBodies();
+  renderTypes();
+  renderWindows();
+  renderChoices();
+}
+
+function currentRequest() {
+  const choices = {};
+  for (const input of $('choices').querySelectorAll('input')) {
+    if (input.value.trim() !== '') choices[input.dataset.choice] = parseChoice(input.value);
+  }
+  const request = { model_type: pick.type, body: pick.body, window: pick.window, choices };
+  const name = $('job-name').value.trim();
+  if (name) request.name = name;
+  return request;
+}
+
+// --- review ---------------------------------------------------------------------
+
+async function doReview(event) {
+  if (event) event.preventDefault();
+  showAlert(null);
+  clearReview();
+  const request = currentRequest();
+  try {
+    review = await postJson('/api/setup/build', request);
+  } catch (error) {
+    showAlert(error);
+    return;
+  }
+  reviewedRequest = Object.assign({}, request, { name: review.name });
+  if (!$('job-name').value.trim()) $('job-name').value = review.name;
+  renderReview(review);
+}
+
+function renderReview(r) {
+  const s = r.setup;
+  const errors = r.issues.filter(i => i.severity === 'error').length;
+  $('review-facts').textContent = `${s.body}, ${s.model_type}, ${s.window} window. `
+    + `${r.issues.length} issue(s), ${errors} error(s). Config SHA-256 ${r.sha256}.`;
+
+  const ib = $('issues-body');
+  ib.replaceChildren();
+  for (const i of r.issues) {
+    const row = el('tr');
+    td(row, '').appendChild(el('span', `sev-${i.severity}`, i.severity));
+    td(row, i.key, 'key');
+    td(row, i.message);
+    td(row, i.action);
+    ib.appendChild(row);
+  }
+  $('issues-none').hidden = r.issues.length > 0;
+
+  const cb = $('changed-body');
+  cb.replaceChildren();
+  for (const c of r.changed) {
+    const row = el('tr');
+    row.dataset.key = c.key;
+    const key = td(row, c.key, 'key');
+    if (c.doc) key.appendChild(el('span', 'doc', c.doc));
+    td(row, shown(c.value) + (c.units ? ` ${c.units}` : ''), 'val');
+    td(row, c.has_default ? shown(c.default) : 'no default', 'val');
+    td(row, c.source);
+    td(row, c.reason);
+    cb.appendChild(row);
+  }
+
+  $('config-file').textContent = r.config_file;
+  $('yaml').textContent = r.yaml;
+
+  const p = r.plan;
+  const refusals = $('refusals');
+  refusals.replaceChildren();
+  for (const x of p.refusals) refusals.appendChild(el('li', null, `Refused (${x.check}): ${x.message}`));
+  const warns = $('plan-warnings');
+  warns.replaceChildren();
+  for (const w of p.warnings) warns.appendChild(el('li', 'warn', w));
+  $('command').textContent = p.command || 'no command: see the refusals above';
+  const rec = p.record || {};
+  const passed = (rec.environment && rec.environment.passed) || {};
+  $('environment').textContent = Object.keys(passed).sort().map(k => `${k}=${passed[k]}`).join('\n');
+  const eng = rec.engine || {};
+  const src = eng.source || {};
+  const fromHead = src.built_from_head === true ? 'yes' : src.built_from_head === false ? 'NO' : 'unknown';
+  const why = [src.head_sha ? `checkout HEAD ${src.head_sha}` : null,
+    src.dirty ? `checkout dirty (${(src.dirty_paths || []).length} path(s))` : null,
+    src.unknown].filter(Boolean).join('; ');
+  $('engine').textContent = eng.path === undefined ? 'Engine: not identified (see the refusals).'
+    : `Engine ${eng.path}, md5 ${eng.md5}. Built from its checkout's HEAD: ${fromHead}`
+      + `${why ? ` (${why})` : ''}.`;
+
+  const inb = $('inputs-body');
+  inb.replaceChildren();
+  for (const x of rec.inputs || []) {
+    const row = el('tr');
+    td(row, x.key, 'key');
+    td(row, x.role);
+    td(row, x.status);
+    td(row, x.size_bytes === undefined ? '' : x.size_bytes.toLocaleString('en-US'), 'num');
+    td(row, x.sha256 || '', 'val');
+    inb.appendChild(row);
+  }
+  $('inputs-none').hidden = (rec.inputs || []).length > 0;
+
+  const e = r.estimate;
+  const eb = $('estimate-body');
+  eb.replaceChildren();
+  const rows = [
+    ['Facets', e.faces === null ? `unknown (${e.faces_source})` : `${e.faces.toLocaleString('en-US')} (${e.faces_source})`],
+    ['Output steps', e.steps.toLocaleString('en-US')],
+    ['Per-step fields', e.fields.map(f => `${f.name} (${f.frames} frames)`).join(', ') || 'none'],
+    ['Output size', bytes(e.output_bytes)],
+    ['Output size with conditional fields', bytes(e.output_bytes_max)],
+    ['View factors', e.view_factors ? JSON.stringify(e.view_factors) : e.view_factors_note],
+    ['Wall time', r.wall],
+  ];
+  for (const [k, v] of rows) {
+    const row = el('tr');
+    td(row, k);
+    td(row, v, 'val');
+    eb.appendChild(row);
+  }
+  const notes = $('estimate-notes');
+  notes.replaceChildren();
+  for (const a of e.assumptions) notes.appendChild(el('li', null, a));
+  for (const a of e.not_counted) notes.appendChild(el('li', null, `Not counted: ${a}`));
+
+  $('script').textContent = r.script;
+  $('copied').textContent = '';
+
+  const blocked = $('blocked');
+  blocked.replaceChildren();
+  for (const b of r.run.blocked_by) blocked.appendChild(el('li', null, b));
+  $('run').disabled = !r.run.possible;
+  $('run-note').textContent = r.run.possible
+    ? `Writes ${r.config_file} as shown and launches the job into ${r.run_folder}.` : 'Run is not possible: see above.';
+  $('step-review').hidden = false;
+  $('step-run').hidden = false;
+  $('job').hidden = true;
+}
+
+async function copyScript() {
+  try {
+    await navigator.clipboard.writeText(review.script);
+    $('copied').textContent = 'Copied.';
+  } catch (e) {
+    const range = document.createRange();
+    range.selectNodeContents($('script'));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    $('copied').textContent = 'Selected: copy with the keyboard.';
+  }
+}
+
+// --- run --------------------------------------------------------------------------
+
+async function doRun() {
+  if (!review || !reviewedRequest) return;
+  showAlert(null);
+  $('run').disabled = true;
+  try {
+    job = await postJson('/api/setup/submit', Object.assign({}, reviewedRequest, { sha256: review.sha256 }));
+  } catch (error) {
+    showAlert(error);
+    $('run').disabled = false;
+    return;
+  }
+  $('run-note').textContent = `Launched: ${job.config_file} written (SHA-256 ${job.sha256}).`;
+  $('job').hidden = false;
+  $('job-name-shown').textContent = job.name;
+  showJob({ state: job.state, reason: 'launched' });
+  poll();
+}
+
+function showJob(item) {
+  $('job-state').textContent = item.state === null || item.state === undefined ? 'not read' : item.state;
+  $('job-state').dataset.state = item.state || '';
+  $('job-reason').textContent = item.reason || '';
+  const link = $('job-run');
+  if (item.run_link) {
+    link.href = `/#/run/${item.run_link}`;
+    link.hidden = false;
+  } else {
+    link.hidden = true;
+  }
+}
+
+async function poll() {
+  clearTimeout(pollTimer);
+  if (!job) return;
+  try {
+    const snap = await getJson('/api/monitor');
+    const item = snap.jobs.find(j => j.id === job.id);
+    if (item) showJob(item);
+    else showJob({ state: null, reason: 'not listed by the monitor yet' });
+    if (item && item.state && ['DONE', 'FAILED', 'LOST'].includes(item.state) && (item.state !== 'DONE' || item.run_link)) return;
+  } catch (error) {
+    showAlert(error);
+  }
+  pollTimer = setTimeout(poll, POLL_MS);
+}
+
+// --- start ------------------------------------------------------------------------
+
+function setDark(dark) {
+  document.body.classList.toggle('dark', dark);
+  localStorage.setItem('ptm-workbench-dark', dark ? '1' : '0');
+}
+
+async function init() {
+  const token = takeTokenFromUrl();
+  setDark(localStorage.getItem('ptm-workbench-dark') === '1');
+  $('dark').checked = document.body.classList.contains('dark');
+  $('dark').addEventListener('change', () => setDark($('dark').checked));
+  $('choices-form').addEventListener('submit', doReview);
+  $('copy-script').addEventListener('click', copyScript);
+  $('run').addEventListener('click', doRun);
+  $('job-name').addEventListener('input', clearReview);
+  $('choices').addEventListener('input', clearReview);
+  if (!token) {
+    showAlert(new Error('No access token. Open the address printed in the terminal when the monitor started; it ends in ?token=...'));
+    return;
+  }
+  try {
+    presets = await getJson('/api/presets');
+  } catch (error) {
+    showAlert(error);
+    return;
+  }
+  document.body.dataset.ready = '1';
+  render();
+}
+
+init();
