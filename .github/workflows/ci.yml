@@ -281,6 +281,12 @@ jobs:
       - name: Engine jobs (ptm.jobs, fake engine)
         run: python3 src/python/tests/test_jobs.py
 
+      # What a submit would launch and record, without launching it, against the
+      # same fake engine; and the size of a run (facets, frames, output bytes,
+      # view-factor nonzeros) before it runs.
+      - name: Job plan and run size (ptm.jobs.plan, ptm.estimate)
+        run: python3 src/python/tests/test_jobs_plan.py
+
       # Jobs on another machine through a fake ssh (a local script that runs the
       # remote command), no network: refusals on environment, engine, configuration
       # and input differences, accept with a reason, push with checksums, status.
