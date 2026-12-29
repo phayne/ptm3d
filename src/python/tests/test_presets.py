@@ -442,11 +442,18 @@ def test_script_round_trip():
         assert setups[1].config["thermal"]["equilibration_orbits"] == 32.0   # 1.1 K <= 2.5 / 2
         # Without a shipped ladder, the script in a fresh interpreter refuses, as the package
         # does (with one shipped, test_shipped_table covers the package).
+        path = Path(tmp) / "s0.py"
+        bare = subprocess.run([sys.executable, str(path)], cwd=tmp, env=env,
+                              capture_output=True, text=True)
         if "global_body/Moon" not in SHIPPED:
-            path = Path(tmp) / "s0.py"
-            bare = subprocess.run([sys.executable, str(path)], cwd=tmp, env=env,
-                                  capture_output=True, text=True)
             assert bare.returncode != 0 and "No measured spin-up ladder" in bare.stderr, bare.stderr
+        else:
+            # With the shipped table, the script alone writes what build() writes from it.
+            assert bare.returncode == 0, bare.stderr
+            with _ladders(SHIPPED):
+                shipped = presets.build("global_body", body="Moon").dumps()
+            assert (Path(tmp) / "c0.yaml").read_text() == shipped
+            assert shipped != setups[0].dumps()     # the placeholder length differs
 
 
 def test_refusals():
@@ -706,6 +713,170 @@ def test_shipped_table():
             assert setup.issues == [], (key, setup.issues)
 
 
+# Frozen copy of the measured numbers in ptm.spinup_ladders (the measurement record is not in
+# the repo): (level, dates, [(N, worst_max_K), ...]) per ladder, and the Moon's level-5 check.
+FROZEN = {
+    "global_body/Moon": (3, ["2026-04-05T00:00:00", "2026-06-30T15:43:12", "2026-09-25T07:26:24",
+                             "2026-12-20T23:09:36"],
+                         [(4, 2.4025917053222656), (8, 0.7249374389648438),
+                          (16, 0.18862533569335938), (32, 0.01920318603515625),
+                          (64, 0.00041961669921875)]),
+    "global_body/Europa": (4, ["2025-01-01T00:00:00", "2026-09-01T19:19:05",
+                               "2026-12-16T20:04:47"],
+                           [(16, 1.3231163024902344), (32, 0.777313232421875),
+                            (64, 0.278778076171875), (128, 0.049816131591796875),
+                            (256, 0.04079437255859375)]),
+    "global_body/Mercury": (3, ["2026-01-01T00:00:00", "2026-02-14T00:00:00"],
+                            [(1, 1.8742218017578125), (2, 0.3724365234375),
+                             (4, 0.0184173583984375), (8, 7.62939453125e-05),
+                             (16, 1.52587890625e-05)]),
+}
+FROZEN_MOON_CHECK = (5, ["2026-06-30T15:43:12"],
+                     [(16, 0.47873687744140625), (32, 0.0170135498046875)])
+# Default 0.5 K criterion: (N, error at N) per body from the measured ladders.
+SHIPPED_N = {"Moon": (16.0, 0.18862533569335938), "Europa": (128.0, 0.049816131591796875),
+             "Mercury": (4.0, 0.0184173583984375)}
+
+
+def _frozen(row):
+    return (row["resolution"], row["dates"], [(r["N"], r["worst_max_K"]) for r in row["ladder"]])
+
+
+def test_shipped_ladders_are_the_measured_numbers():
+    """Every shipped N and error equals the frozen copy; default lengths Moon 16, Europa 128, Mercury 4."""
+    assert set(SHIPPED) == set(FROZEN), SHIPPED.keys()
+    for key, frozen in FROZEN.items():
+        row = SHIPPED[key]
+        assert _frozen(row) == frozen, key
+        assert row["incidence_angle_albedo"] is False, key
+        n_dates = len(row["dates"])
+        assert row["source"] == (
+            "self-convergence against a validated longer spin-up, per-face max surface "
+            f"temperature over all frames, worst over {n_dates} start dates "
+            f"({', '.join(row['dates'])}), engine default albedo law"), row["source"]
+        assert presets._BODY_ROWS[key.split("/")[1]]["start_time"] in row["dates"], key
+    moon = SHIPPED["global_body/Moon"]
+    assert [_frozen(c) for c in moon["resolution_checks"]] == [FROZEN_MOON_CHECK]
+    assert moon["resolution_checks"][0]["source"].startswith(
+        "self-convergence against a validated longer spin-up, per-face max surface temperature "
+        "over all frames, worst over 1 start date (2026-06-30T15:43:12, ")
+    assert not any("resolution_checks" in SHIPPED[k] for k in FROZEN if k != "global_body/Moon")
+    with _ladders(SHIPPED):
+        for body, (n, err) in SHIPPED_N.items():
+            assert presets.spinup_orbits("global_body", body) == (n, err), body
+            setup = presets.build("global_body", body=body)
+            assert setup.config["thermal"]["equilibration_orbits"] == n and setup.issues == []
+        # The Europa plateau (N=256 0.041 K) bounds the criteria offered from below.
+        _raises(lambda: presets.spinup_orbits("global_body", "Europa", 0.08), "from 0.0815887 K up")
+
+
+# Moon level 3, start 2026-04-05 alone (one date of the measured ladder): N=8 is worse than N=4.
+MOON_D0 = [{"N": 4, "worst_max_K": 0.5548095703125}, {"N": 8, "worst_max_K": 0.7249374389648438},
+           {"N": 16, "worst_max_K": 0.092193603515625}, {"N": 32, "worst_max_K": 0.01920318603515625},
+           {"N": 64, "worst_max_K": 0.00035858154296875}]
+
+
+def test_shortest_n_stays_settled_at_every_longer_n():
+    """Shortest N = smallest N at which it and every longer measured N pass, not the first pass."""
+    settled = presets._shortest_settled
+    assert settled(MOON_D0, 0.6) == 2           # N=4 passes 0.6 K, but N=8 does not: N=16
+    assert settled(MOON_D0, 0.73) == 0          # every rung within 0.73 K: N=4
+    assert settled(MOON_D0, 0.0922) == 2 and settled(MOON_D0, 0.0921) == 3
+    assert settled(MOON_D0, 0.00035858154296875) == 4
+    assert settled(MOON_D0, 0.0003) is None and settled([], 1.0) is None
+    # spinup_orbits applies the same rule (the loader would refuse this ladder, so it is
+    # handed over directly).
+    row = dict(PLACEHOLDER["global_body/Moon"], ladder=MOON_D0)
+    real = presets._ladder
+    presets._ladder = lambda key: row
+    try:
+        assert presets.spinup_orbits("global_body", "Moon", 1.2) == (16.0, 0.092193603515625)
+        assert presets.spinup_orbits("global_body", "Moon", 1.46) == (4.0, 0.5548095703125)
+        _raises(lambda: presets.spinup_orbits("global_body", "Moon", 0.0006), "not extrapolated")
+    finally:
+        presets._ladder = real
+    # The shipped table holds worst-over-dates ladders, which must not grow with N.
+    with _ladders({**PLACEHOLDER, "global_body/Moon": row}):
+        _raises(lambda: presets.build("global_body", body="Moon"),
+                "the error grows from 0.55481 K to 0.724937 K at N=8")
+
+
+def test_resolution_check_quoted_in_the_warning():
+    """The Moon's level-5 check makes the finer-mesh warning concrete; it never sets N."""
+    with _ladders(SHIPPED):
+        five = presets.build("global_body", body="Moon", choices={"resolution": 5})
+        assert five.config["thermal"]["equilibration_orbits"] == 16.0
+        issues = _issues(five, "mesh.resolution")
+        assert len(issues) == 1, five.issues
+        assert issues[0].message == (
+            "The spin-up length (16 orbits) was measured on icosphere level 3, whose faces "
+            "nearest the poles are at 85.1° latitude. At level 5 they reach 88.8°, where the "
+            "ground stays colder and settles more slowly, so polar temperatures may not have "
+            "settled. At level 5 the spin-up was measured at 1 start date only "
+            "(2026-06-30T15:43:12; reference N=64; N=128 differs from it by at most 0.0004 K): "
+            "N=16 0.48 K, N=32 0.017 K, so the 0.5 K criterion needed 32 orbits there."), issues[0]
+        assert issues[0].action == (
+            "Before using results poleward of 85°, run again with thermal.equilibration_orbits "
+            "= 32 and check that polar temperatures change by less than 0.5 K."), issues[0]
+        six = _issues(presets.build("global_body", body="Moon", choices={"resolution": 6}),
+                      "mesh.resolution")[0]
+        assert six.message.endswith("needed 32 orbits there. Level 6 is not measured."), six
+        four = _issues(presets.build("global_body", body="Moon", choices={"resolution": 4}),
+                       "mesh.resolution")[0]
+        assert "At level 5 the spin-up was measured" in four.message
+        assert "is not measured" not in four.message, four
+        tight = _issues(presets.build("global_body", body="Moon",
+                                      choices={"resolution": 5, "spinup_accuracy_K": 0.01}),
+                        "mesh.resolution")[0]
+        assert "so no measured length met the 0.01 K criterion there." in tight.message, tight
+        assert tight.action.endswith("= 128 and check that polar temperatures change by less "
+                                     "than 0.01 K."), tight
+        loose = _issues(presets.build("global_body", body="Moon",
+                                      choices={"resolution": 5, "spinup_accuracy_K": 1.0}),
+                        "mesh.resolution")[0]
+        assert "so the 1 K criterion needed 16 orbits there." in loose.message, loose
+        assert presets.build("global_body", body="Moon", choices={"resolution": 3}).issues == []
+        assert presets.build("global_body", body="Europa", choices={"resolution": 5}).issues
+    # A check needing more than twice the chosen N lengthens the recheck at or above its level.
+    table = copy.deepcopy(SHIPPED)
+    table["global_body/Moon"]["resolution_checks"][0]["ladder"] = [
+        {"N": 16, "worst_max_K": 0.9}, {"N": 64, "worst_max_K": 0.01}]
+    with _ladders(table):
+        for level, n in ((5, "64"), (6, "64"), (4, "32")):
+            action = _issues(presets.build("global_body", body="Moon",
+                                           choices={"resolution": level}),
+                             "mesh.resolution")[0].action
+            assert f"thermal.equilibration_orbits = {n} and" in action, (level, action)
+
+
+def test_resolution_checks_checked():
+    """A malformed resolution check is refused with the fault, like a malformed ladder."""
+    def broken(change):
+        table = copy.deepcopy(SHIPPED)
+        change(table["global_body/Moon"])
+        return table
+
+    def check(r):
+        return r["resolution_checks"][0]
+
+    cases = [
+        (lambda r: r.update(resolution_checks={}), "resolution_checks {} is not a list"),
+        (lambda r: r["resolution_checks"].append(5), "resolution check 5 is not a mapping"),
+        (lambda r: check(r).update(resolution=3), "level 3: the level is not above the ladder's (3)"),
+        (lambda r: check(r).update(incidence_angle_albedo=True), "level 5: it was measured with "
+         "another albedo law"),
+        (lambda r: check(r).pop("source"), "level 5: no source"),
+        (lambda r: check(r)["ladder"][1].update(worst_max_K=0.6), "level 5: the error grows"),
+        (lambda r: check(r).update(resolution_checks=[]), "level 5: it holds resolution_checks"),
+    ]
+    for change, words in cases:
+        with _ladders(broken(change)):
+            _raises(lambda: presets.build("global_body", body="Moon"),
+                    "The spin-up ladder of global_body/Moon in ptm.spinup_ladders is malformed: "
+                    "resolution", words)
+            presets.build("global_body", body="Europa")
+
+
 def _engine_icosphere_polar_latitudes(levels):
     """Largest |latitude| of a face centroid of the engine's icosphere at each level [deg].
 
@@ -877,6 +1048,10 @@ TESTS = [
     test_spinup_refused_outside_the_measured_range,
     test_ladder_table_checked,
     test_shipped_table,
+    test_shipped_ladders_are_the_measured_numbers,
+    test_shortest_n_stays_settled_at_every_longer_n,
+    test_resolution_check_quoted_in_the_warning,
+    test_resolution_checks_checked,
     test_resolution_above_tested_warned,
     test_europa_start_date_warned,
     test_cadence_resolution_and_window_text,

@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import body_capabilities, config
 from .body_table import IMPLEMENTED_BODIES
@@ -63,8 +63,9 @@ MOON_ECLIPSE_YEAR_DAYS = 346.62
 # Spin-up. The user chooses ONE accuracy criterion (choice spinup_accuracy_K,
 # the largest change of surface temperature at any face the spin-up may leave);
 # the length follows from the measured ladders in ptm.spinup_ladders
-# (SPINUP_LADDERS): the shortest measured N whose worst error over every
-# tested start date is at most the criterion / SPINUP_MARGIN. A criterion
+# (SPINUP_LADDERS): the smallest measured N at which that N and every longer
+# measured N have a worst error, over every tested start date, of at most the
+# criterion / SPINUP_MARGIN (_shortest_settled). A criterion
 # that no measured N meets is refused with the measured range; nothing is
 # extrapolated and the engine's spin-up predictor is not used.
 # thermal.equilibration_orbits is the only spin-up key a preset writes.
@@ -493,10 +494,11 @@ def spinup_orbits(model_type: str, body: str,
                   accuracy_K: float = DEFAULT_SPINUP_ACCURACY_K) -> Tuple[float, float]:
     """Spin-up length for an accuracy criterion, from the measured ladder only.
 
-    The length is the smallest measured N whose worst error, over every face,
-    output frame and tested start date, is at most ``accuracy_K /``
-    :data:`SPINUP_MARGIN`. A criterion looser than the error of the smallest
-    measured N gives that N.
+    The length is the smallest measured N at which that N and every longer
+    measured N have a worst error, over every face, output frame and tested
+    start date, of at most ``accuracy_K /`` :data:`SPINUP_MARGIN`
+    (:func:`_shortest_settled`). A criterion looser than the error of the
+    smallest measured N gives that N.
 
     Parameters
     ----------
@@ -528,15 +530,32 @@ def spinup_orbits(model_type: str, body: str,
     key = f"{model_type}/{_body_name(body)}"
     row = _ladder(key)
     target = accuracy_K / SPINUP_MARGIN
-    for rung in row["ladder"]:
-        if rung["worst_max_K"] <= target:
-            return float(rung["N"]), float(rung["worst_max_K"])
+    index = _shortest_settled(row["ladder"], target)
+    if index is not None:
+        rung = row["ladder"][index]
+        return float(rung["N"]), float(rung["worst_max_K"])
     raise PresetError(
         f"A spin-up accuracy of {accuracy_K:g} K needs a measured error of at most "
         f"{target:g} K ({SPINUP_MARGIN:g}x margin), but the spin-up ladder of {key} was "
         f"measured only from N={_ladder_range(row)}, so criteria from "
         f"{SPINUP_MARGIN * row['ladder'][-1]['worst_max_K']:g} K up are offered. Lengths "
         f"outside the measured ladder are not extrapolated.")
+
+
+def _shortest_settled(rungs: Sequence[Mapping[str, Any]], target: float) -> Optional[int]:
+    """Index of the smallest N at which it and every longer N are within ``target`` [K].
+
+    A rung within the target followed by a longer one that is not (a ladder
+    that is not monotone at some start date) does not count: the length must
+    stay settled however much longer the run spins up. None if the longest
+    measured N is not within the target.
+    """
+    index = None
+    for i in range(len(rungs) - 1, -1, -1):
+        if rungs[i]["worst_max_K"] > target:
+            break
+        index = i
+    return index
 
 
 def _ladder_range(row: Mapping[str, Any]) -> str:
@@ -561,8 +580,10 @@ def _ladder(key: str) -> Mapping[str, Any]:
     ------
     PresetError
         If there is none, or it is malformed: a missing field, N not
-        increasing, an error that is not a finite number >= 0, or an error
-        that grows with N (a ladder that has not converged).
+        increasing, an error that is not a finite number >= 0, an error
+        that grows with N (a ladder that has not converged), or a resolution
+        check that is malformed, not finer than the ladder, or measured with
+        another albedo law.
     """
     row = SPINUP_LADDERS.get(key)
     if row is None:
@@ -574,6 +595,29 @@ def _ladder(key: str) -> Mapping[str, Any]:
         return PresetError(f"The spin-up ladder of {key} in ptm.spinup_ladders is malformed: "
                            f"{why}.")
 
+    _check_ladder_row(row, bad)
+    checks = row.get("resolution_checks", [])
+    if not isinstance(checks, list):
+        raise bad(f"resolution_checks {checks!r} is not a list")
+    for check in checks:
+        if not isinstance(check, Mapping):
+            raise bad(f"resolution check {check!r} is not a mapping")
+
+        def bad_check(why: str, level: Any = check.get("resolution")) -> PresetError:
+            return bad(f"resolution check at level {level!r}: {why}")
+
+        if "resolution_checks" in check:
+            raise bad_check("it holds resolution_checks of its own")
+        _check_ladder_row(check, bad_check)
+        if check["resolution"] <= row["resolution"]:
+            raise bad_check(f"the level is not above the ladder's ({row['resolution']})")
+        if check["incidence_angle_albedo"] is not row["incidence_angle_albedo"]:
+            raise bad_check("it was measured with another albedo law than the ladder")
+    return row
+
+
+def _check_ladder_row(row: Mapping[str, Any], bad: Callable[[str], PresetError]) -> None:
+    """Raise ``bad(why)`` if a ladder row (or a resolution check) is malformed."""
     missing = [k for k in _LADDER_KEYS if k not in row]
     if missing:
         raise bad(f"no {', '.join(missing)}")
@@ -599,7 +643,6 @@ def _ladder(key: str) -> Mapping[str, Any]:
         if err > previous_err:
             raise bad(f"the error grows from {previous_err:g} K to {err:g} K at N={n:g}")
         previous_n, previous_err = float(n), float(err)
-    return row
 
 
 def build(model_type: str, *, body: str, where: Optional[str] = None, window: str = "diurnal",
@@ -751,7 +794,7 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
               f"Albedo law: {'Hapke' if albedo_law else 'engine default'} "
               f"(incidence_angle_albedo {str(albedo_law).lower()}), status: {albedo['status']}.")
     issues = config.validate(cfg)
-    issues += _preset_warnings(name, given, level, orbits, ladder, cfg["simulation"])
+    issues += _preset_warnings(name, given, level, orbits, accuracy, ladder, cfg["simulation"])
     step_h = cfg["simulation"]["duration_days"] * 24.0 / cfg["simulation"]["timesteps"]
     if step_h > cadence_hours(name) * (1 + 1e-12):
         frames = recommended_timesteps(name, cfg["simulation"]["duration_days"])
@@ -769,10 +812,13 @@ _CADENCE_WHY = ("a smooth sphere has no brief sunlit flashes behind horizons, so
 
 
 def _preset_warnings(name: str, given: Mapping[str, Any], level: int, orbits: float,
-                     ladder: Mapping[str, Any], sim: Mapping[str, Any]) -> List[config.Issue]:
+                     accuracy: float, ladder: Mapping[str, Any],
+                     sim: Mapping[str, Any]) -> List[config.Issue]:
     """Warnings where a setup leaves what its spin-up ladder was measured on.
 
-    A level above the ladder's (faces closer to the poles), a level above
+    A level above the ladder's (faces closer to the poles; the ladder's
+    resolution checks are quoted, and one at or below the chosen level
+    lengthens the suggested recheck), a level above
     :data:`_SIZE_WARNING_ABOVE_LEVEL` (the output size), and, for a body in
     :data:`_START_DATE_WARNING`, a start date that is not one of the ladder's.
     """
@@ -780,17 +826,28 @@ def _preset_warnings(name: str, given: Mapping[str, Any], level: int, orbits: fl
     frames = sim["timesteps"]
     tested = ladder["resolution"]
     lat0 = _polar_face_latitude(tested)
-    recheck = (f"Before using results poleward of {lat0:.0f}°, run again with "
-               f"thermal.equilibration_orbits = {2 * orbits:g} and check that polar "
-               f"temperatures change by less than 0.5 K.")
+
+    def recheck(n: float) -> str:
+        return (f"Before using results poleward of {lat0:.0f}°, run again with "
+                f"thermal.equilibration_orbits = {n:g} and check that polar "
+                f"temperatures change by less than {accuracy:g} K.")
+
     if level > tested:
-        issues.append(config.Issue(
-            "mesh.resolution", "warning",
+        message = (
             f"The spin-up length ({orbits:g} orbits) was measured on icosphere level {tested}, "
             f"whose faces nearest the poles are at {lat0:.1f}° latitude. At level {level} they "
             f"reach {_polar_face_latitude(level):.1f}°, where the ground stays colder and "
-            f"settles more slowly, so polar temperatures may not have settled.",
-            recheck))
+            f"settles more slowly, so polar temperatures may not have settled.")
+        again = 2 * orbits
+        for check in ladder.get("resolution_checks", []):
+            text, needed = _resolution_check_text(check, accuracy)
+            message += text
+            if check["resolution"] <= level and needed is not None:
+                again = max(again, needed)
+        if ladder.get("resolution_checks") and \
+                level > max(c["resolution"] for c in ladder["resolution_checks"]):
+            message += f" Level {level} is not measured."
+        issues.append(config.Issue("mesh.resolution", "warning", message, recheck(again)))
     if level > _SIZE_WARNING_ABOVE_LEVEL:
         faces = 20 * 4 ** level
         gigabytes = faces * frames * _BYTES_PER_FACE_FRAME / 1e9
@@ -807,8 +864,26 @@ def _preset_warnings(name: str, given: Mapping[str, Any], level: int, orbits: fl
         issues.append(config.Issue(
             "simulation.start_time", "warning",
             f"The spin-up length was measured at {_dates_text(len(dates))} "
-            f"({', '.join(dates)}). " + _START_DATE_WARNING[name], recheck))
+            f"({', '.join(dates)}). " + _START_DATE_WARNING[name], recheck(2 * orbits)))
     return issues
+
+
+def _resolution_check_text(check: Mapping[str, Any],
+                           accuracy: float) -> Tuple[str, Optional[float]]:
+    """Sentence quoting a resolution check, and the N it needs for the criterion (or None).
+
+    A check may cover fewer start dates than its ladder, so its N is only
+    suggested in a warning, never written.
+    """
+    dates = check["dates"]
+    rungs = ", ".join(f"N={r['N']:g} {r['worst_max_K']:.2g} K" for r in check["ladder"])
+    index = _shortest_settled(check["ladder"], accuracy / SPINUP_MARGIN)
+    needed = None if index is None else float(check["ladder"][index]["N"])
+    outcome = (f"no measured length met the {accuracy:g} K criterion there" if needed is None
+               else f"the {accuracy:g} K criterion needed {needed:g} orbits there")
+    return (f" At level {check['resolution']} the spin-up was measured at "
+            f"{_dates_text(len(dates))} only ({', '.join(dates)}; reference "
+            f"{check['reference']}): {rungs}, so {outcome}.", needed)
 
 
 def _polar_face_latitude(level: int) -> float:
