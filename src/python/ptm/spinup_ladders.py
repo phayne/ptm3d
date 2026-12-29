@@ -19,10 +19,12 @@ Format of :data:`LADDERS`: ``{"<model type>/<body>": row}``, each row::
         "ladder": [{"N": 16, "worst_max_K": 0.189}, ...],  # N increasing
         "source": "how the numbers were measured",
         "resolution_checks": [row, ...],     # optional, see below
+        "window_checks": [row, ...],         # optional, see below
     }
 
 ``worst_max_K`` is the per-face maximum error [K], maximized over faces,
-output frames and the start dates in ``dates``.
+output frames and the start dates in ``dates``. A row's ladder is measured
+over the diurnal window (one solar day).
 
 ``resolution_checks`` (optional) holds ladders measured at a finer level than
 the row's, in the same format without ``resolution_checks``. They may cover
@@ -31,6 +33,16 @@ proves a length too short, so the length a check needs is a lower bound: at
 or above a check's level the setup writes the larger of the row's length and
 the check's. A setup finer than the row's level is warned, and the warning
 quotes the checks.
+
+``window_checks`` (optional) holds ladders measured over a longer standard
+window, on the row's level, with two more fields: ``"window"`` (``"seasonal"``)
+and ``"duration_days"`` (its length). The engine runs the spin-up at the
+output cadence, so a longer window spins up on a slightly different time grid
+and its error is not the diurnal ladder's (Moon, one date, N=8: 0.36 K over
+the seasonal window against 0.27 K over the diurnal one). A window check is a lower bound in
+the same way as a resolution check: for that window the setup writes the
+larger of the row's length and the check's. A setup over a longer window
+without a check says the length was not checked over it.
 """
 
 from __future__ import annotations
@@ -71,6 +83,26 @@ LADDERS: Dict[str, Dict[str, Any]] = {
                            "surface temperature over all frames, worst over 1 start date "
                            "(2026-06-30T15:43:12, the level-3 date with the largest polar "
                            "error at N=16), engine default albedo law"),
+            },
+        ],
+        "window_checks": [
+            {
+                "window": "seasonal",
+                "duration_days": 346.62,
+                "resolution": 3,
+                "incidence_angle_albedo": False,
+                "dates": ["2026-06-30T15:43:12"],
+                "reference": "N=64; N=128 differs from it by at most 0.0004 K",
+                "ladder": [
+                    {"N": 4, "worst_max_K": 1.2115325927734375},
+                    {"N": 8, "worst_max_K": 0.3616676330566406},
+                    {"N": 16, "worst_max_K": 0.16728973388671875},
+                    {"N": 32, "worst_max_K": 0.0192718505859375},
+                ],
+                "source": ("self-convergence against a validated longer spin-up, per-face max "
+                           "surface temperature over all 8319 frames of the seasonal window, "
+                           "worst over 1 start date (2026-06-30T15:43:12, the level-3 date with "
+                           "the largest polar error at N=16), engine default albedo law"),
             },
         ],
     },

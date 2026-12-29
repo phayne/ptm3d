@@ -5,7 +5,9 @@ Every preset on every body and window is built and checked: the identity keys
 are written, ``ptm.config.validate`` finds nothing, no view-factor key, thermal
 time-step key or GPU run is written, and the spin-up length is the only spin-up
 key, chosen from a measured ladder by the accuracy criterion with a 2x margin
-(refused outside the measured range). The tests run with a PLACEHOLDER ladder
+(refused outside the measured range); over a window longer than the diurnal one,
+the ladder's check over that window is a lower bound, or the setup says the length
+was not checked over it. The tests run with a PLACEHOLDER ladder
 table defined here, never shipped; the shipped table is checked on its own. The window lengths come from the engine's body table (the
 Moon's seasonal year is the eclipse year the engine uses; Mercury and Europa
 have no seasonal window), and the output cadence is min(1 h, solar day / 96). The
@@ -778,6 +780,10 @@ FROZEN = {
 }
 FROZEN_MOON_CHECK = (5, ["2026-06-30T15:43:12"],
                      [(16, 0.47873687744140625), (32, 0.0170135498046875)])
+# The Moon's seasonal-window check: (window, duration_days, level, dates, rungs).
+FROZEN_MOON_SEASONAL = ("seasonal", 346.62, 3, ["2026-06-30T15:43:12"],
+                        [(4, 1.2115325927734375), (8, 0.3616676330566406),
+                         (16, 0.16728973388671875), (32, 0.0192718505859375)])
 # Default 0.5 K criterion: (N, error at N) per body from the measured ladders.
 SHIPPED_N = {"Moon": (16.0, 0.18862533569335938), "Europa": (128.0, 0.049816131591796875),
              "Mercury": (4.0, 0.0184173583984375)}
@@ -806,6 +812,14 @@ def test_shipped_ladders_are_the_measured_numbers():
         "self-convergence against a validated longer spin-up, per-face max surface temperature "
         "over all frames, worst over 1 start date (2026-06-30T15:43:12, ")
     assert not any("resolution_checks" in SHIPPED[k] for k in FROZEN if k != "global_body/Moon")
+    assert [(c["window"], c["duration_days"]) + _frozen(c) for c in moon["window_checks"]] == \
+        [FROZEN_MOON_SEASONAL]
+    assert moon["window_checks"][0]["incidence_angle_albedo"] is False
+    assert moon["window_checks"][0]["source"].startswith(
+        "self-convergence against a validated longer spin-up, per-face max surface temperature "
+        "over all 8319 frames of the seasonal window, worst over 1 start date "
+        "(2026-06-30T15:43:12, ")
+    assert not any("window_checks" in SHIPPED[k] for k in FROZEN if k != "global_body/Moon")
     with _ladders(SHIPPED):
         for body, (n, err) in SHIPPED_N.items():
             assert presets.spinup_orbits("global_body", body) == (n, err), body
@@ -1033,6 +1047,154 @@ def test_resolution_checks_checked():
             presets.build("global_body", body="Europa")
 
 
+def test_window_check_sets_a_lower_bound_over_its_window():
+    """Seasonal: N = max(ladder N, window-check N), a lower bound; other long windows: unchecked."""
+    key = "thermal.equilibration_orbits"
+    checked = ("Spin-up length measured over the 29.530588 d diurnal window and checked over "
+               "the 346.62 d seasonal window on level 3 at 1 start date (N=16: 0.17 K).")
+    detail = (" Over the seasonal window on level 3 the spin-up was measured at 1 start date "
+              "only (2026-06-30T15:43:12; reference N=64; N=128 differs from it by at most "
+              "0.0004 K): N=4 1.2 K, N=8 0.36 K, N=16 0.17 K, N=32 0.019 K, so the 0.5 K "
+              "criterion needs at least 16 orbits there, a lower bound from 1 start date.")
+    with _ladders(SHIPPED):
+        seasonal = presets.build("global_body", body="Moon", window="seasonal")
+        assert seasonal.config["thermal"]["equilibration_orbits"] == 16.0
+        assert seasonal.issues == [], seasonal.issues
+        assert ("measured 0.19 K worst over 4 start dates.\n" + checked + "\nSurface") in \
+            seasonal.header, seasonal.header
+        reason = _reasons(seasonal)[key]
+        assert ("N=64 0.00042 K. " + checked + detail + " Surface temperature only") in reason, \
+            reason
+        # The diurnal window is the ladder's own: no window sentence.
+        diurnal = presets.build("global_body", body="Moon")
+        for text in (diurnal.header, _reasons(diurnal)[key]):
+            assert "Spin-up length measured over" not in text and "-window" not in text, text
+        # A custom window is not checked, and says so (any body).
+        for body, day in (("Moon", "29.530588"), ("Mercury", "175.938"), ("Europa", "3.55")):
+            custom = presets.build("global_body", body=body, window="custom",
+                                   choices={"duration_days": 40.5})
+            line = (f"Spin-up length measured over the {day} d diurnal window only; not "
+                    f"checked over this 40.5 d custom window.")
+            assert "\n" + line + "\n" in custom.header, custom.header
+            assert line in _reasons(custom)[key], body
+        # Tighter criteria: the check's own rungs decide; none meets 0.0385 K -> refused.
+        tight = presets.build("global_body", body="Moon", window="seasonal",
+                              choices={"spinup_accuracy_K": 0.039})
+        assert tight.config["thermal"]["equilibration_orbits"] == 32.0
+        assert "on level 3 at 1 start date (N=32: 0.019 K)." in tight.header, tight.header
+        msg = str(_raises(lambda: presets.build("global_body", body="Moon", window="seasonal",
+                                                choices={"spinup_accuracy_K": 0.0385})))
+        assert msg == (
+            "Over the seasonal window, a spin-up accuracy of 0.0385 K needs a measured error of "
+            "at most 0.01925 K (2x margin) there too, but the spin-up over it was measured only "
+            "from N=4 to 32 orbits, 1.2 to 0.019 K worst over 1 start date, so for this window "
+            "criteria from 0.039 K up are offered. Lengths outside the measured ladder are not "
+            "extrapolated."), msg
+        # The diurnal window is not limited by the seasonal check.
+        assert presets.build("global_body", body="Moon", choices={
+            "spinup_accuracy_K": 0.0385}).config["thermal"]["equilibration_orbits"] == 32.0
+        # Loose criterion: the check's shortest settled rung (N=8, 0.36 K) is quoted.
+        loose = presets.build("global_body", body="Moon", window="seasonal",
+                              choices={"spinup_accuracy_K": 1.5})
+        assert loose.config["thermal"]["equilibration_orbits"] == 8.0
+        assert "(N=8: 0.36 K)." in loose.header, loose.header
+        # Level 5: the level-5 check binds; both checks are quoted.
+        five = presets.build("global_body", body="Moon", window="seasonal",
+                             choices={"resolution": 5})
+        assert five.config["thermal"]["equilibration_orbits"] == 32.0
+        reason = _reasons(five)[key]
+        assert "N=32 from the level-5 check" in reason and detail in reason, reason
+    # A window check needing more than the ladder: written over that window only.
+    table = copy.deepcopy(SHIPPED)
+    table["global_body/Moon"]["window_checks"][0]["ladder"] = [
+        {"N": 16, "worst_max_K": 0.9}, {"N": 64, "worst_max_K": 0.01}]
+    with _ladders(table):
+        seasonal = presets.build("global_body", body="Moon", window="seasonal")
+        assert seasonal.config["thermal"]["equilibration_orbits"] == 64.0
+        assert ("64 orbits, a lower bound from 1 start date over the seasonal window on level 3 "
+                "(measured 0.010 K there; the level-3 ladder gives N=16).\n") in \
+            seasonal.header, seasonal.header
+        assert _reasons(seasonal)[key].startswith(
+            "0.5 K requested; N=64, the larger of N=16 from the ladder (0.19 K worst over 4 "
+            "start dates, 2x margin) and N=64 from the seasonal-window check, a lower bound "
+            "from 1 start date. "), _reasons(seasonal)[key]
+        assert presets.build("global_body", body="Moon").config["thermal"][
+            "equilibration_orbits"] == 16.0
+    # The lowest criterion offered for the window is rounded up, so it is accepted
+    # (2 x 0.0121 = 0.0242 K prints 0.025, not 0.024).
+    table = copy.deepcopy(SHIPPED)
+    table["global_body/Moon"]["window_checks"][0]["ladder"][-1]["worst_max_K"] = 0.0121
+    with _ladders(table):
+        _raises(lambda: presets.build("global_body", body="Moon", window="seasonal",
+                                      choices={"spinup_accuracy_K": 0.024}),
+                "so for this window criteria from 0.025 K up are offered.")
+        assert presets.build("global_body", body="Moon", window="seasonal", choices={
+            "spinup_accuracy_K": 0.025}).config["thermal"]["equilibration_orbits"] == 64.0
+    # A check measured over another length does not apply: refused, not reused.
+    table = copy.deepcopy(SHIPPED)
+    table["global_body/Moon"]["window_checks"][0]["duration_days"] = 365.25
+    with _ladders(table):
+        msg = str(_raises(lambda: presets.build("global_body", body="Moon", window="seasonal")))
+        assert msg == ("The spin-up of the Moon was checked over a 365.25 d seasonal window, but "
+                       "the seasonal window is 346.62 d, so the check does not apply."), msg
+    # Without a check (the placeholder table), the seasonal window says it is not checked.
+    seasonal = presets.build("global_body", body="Moon", window="seasonal")
+    assert ("\nSpin-up length measured over the 29.530588 d diurnal window only; not checked "
+            "over this 346.62 d seasonal window.\n") in seasonal.header, seasonal.header
+
+
+def test_window_checks_checked():
+    """A malformed window check is refused with the fault, like a malformed ladder."""
+    def broken(change):
+        table = copy.deepcopy(SHIPPED)
+        change(table["global_body/Moon"])
+        return table
+
+    def check(r):
+        return r["window_checks"][0]
+
+    cases = [
+        (lambda r: r.update(window_checks={}), "window_checks {} is not a list"),
+        (lambda r: r["window_checks"].append(5), "window check 5 is not a mapping"),
+        (lambda r: check(r).update(window="custom"),
+         "window check 'custom': the window is not one of seasonal"),
+        (lambda r: check(r).pop("window"), "window check None: the window is not one of"),
+        (lambda r: r["window_checks"].append(copy.deepcopy(check(r))),
+         "window check 'seasonal': the window is checked twice"),
+        (lambda r: check(r).update(duration_days=0), "'seasonal': duration_days 0 is not a "
+         "number > 0"),
+        (lambda r: check(r).update(duration_days="346.62"), "duration_days '346.62' is not"),
+        (lambda r: check(r).update(resolution=5), "'seasonal': the level is not the ladder's (3)"),
+        (lambda r: check(r).update(incidence_angle_albedo=True),
+         "'seasonal': it was measured with another albedo law"),
+        (lambda r: check(r).pop("source"), "'seasonal': no source"),
+        (lambda r: check(r)["ladder"][2].update(worst_max_K=0.5), "'seasonal': the error grows"),
+        (lambda r: check(r).update(window_checks=[]), "'seasonal': it holds window_checks"),
+        (lambda r: check(r).update(resolution_checks=[]),
+         "'seasonal': it holds resolution_checks"),
+        (lambda r: r["resolution_checks"][0].update(window_checks=[]),
+         "level 5: it holds window_checks"),
+    ]
+    for change, words in cases:
+        with _ladders(broken(change)):
+            _raises(lambda: presets.build("global_body", body="Moon"),
+                    "The spin-up ladder of global_body/Moon in ptm.spinup_ladders is malformed: ",
+                    words)
+            presets.build("global_body", body="Europa")
+
+
+def test_window_lengths_print_as_written():
+    """Day and window lengths print as the config writes them (29.530588, not 29.5306)."""
+    for body in IMPLEMENTED_BODIES:
+        setup = presets.build("global_body", body=body)
+        days = setup.config["simulation"]["duration_days"]
+        assert f"(the engine's {days!r} d day," in _reasons(setup)["simulation.duration_days"]
+        assert f"{days!r}" in config.dumps(setup.config), body
+    assert "(the engine's 29.530588 d day," in _reasons(presets.build(
+        "global_body", body="Moon"))["simulation.duration_days"]
+    assert presets._days(346.62) == "346.62" and presets._days(3.55) == "3.55"
+
+
 def _engine_icosphere_polar_latitudes(levels):
     """Largest |latitude| of a face centroid of the engine's icosphere at each level [deg].
 
@@ -1213,6 +1375,9 @@ TESTS = [
     test_spinup_length_unit_per_body,
     test_errors_two_significant_figures_and_scope,
     test_resolution_checks_checked,
+    test_window_check_sets_a_lower_bound_over_its_window,
+    test_window_checks_checked,
+    test_window_lengths_print_as_written,
     test_resolution_above_tested_warned,
     test_europa_start_date_warned,
     test_cadence_resolution_and_window_text,

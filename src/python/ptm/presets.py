@@ -144,6 +144,11 @@ def _k_up(value: float) -> str:
     return _k(math.ceil(value / step - 1e-9) * step)
 
 
+def _days(value: float) -> str:
+    """A window or day length [d] as the config writes it: ``"29.530588"``, ``"346.62"``."""
+    return repr(float(value))
+
+
 # What the spin-up criterion covers, in the spin-up reason and the header.
 _SPINUP_SCOPE = ("Surface temperature only; deeper temperatures settle more slowly (not "
                  "measured); this is spin-up error, not model accuracy.")
@@ -642,6 +647,9 @@ def _dates_text(count: int) -> str:
 
 _LADDER_KEYS = ("resolution", "incidence_angle_albedo", "dates", "reference", "ladder", "source")
 
+# Standard windows longer than the diurnal one, over which a ladder may be checked.
+_CHECKED_WINDOWS = ("seasonal",)
+
 
 def _ladder(key: str) -> Mapping[str, Any]:
     """The measured spin-up ladder of a preset, checked.
@@ -651,9 +659,11 @@ def _ladder(key: str) -> Mapping[str, Any]:
     PresetError
         If there is none, or it is malformed: a missing field, N not
         increasing, an error that is not a finite number >= 0, an error
-        that grows with N (a ladder that has not converged), or a resolution
+        that grows with N (a ladder that has not converged), a resolution
         check that is malformed, not finer than the ladder, or measured with
-        another albedo law.
+        another albedo law, or a window check that is malformed, for a window
+        not in :data:`_CHECKED_WINDOWS` or checked twice, on another level
+        than the ladder's, or measured with another albedo law.
     """
     row = SPINUP_LADDERS.get(key)
     if row is None:
@@ -676,13 +686,40 @@ def _ladder(key: str) -> Mapping[str, Any]:
         def bad_check(why: str, level: Any = check.get("resolution")) -> PresetError:
             return bad(f"resolution check at level {level!r}: {why}")
 
-        if "resolution_checks" in check:
-            raise bad_check("it holds resolution_checks of its own")
+        nested = [k for k in ("resolution_checks", "window_checks") if k in check]
+        if nested:
+            raise bad_check(f"it holds {nested[0]} of its own")
         _check_ladder_row(check, bad_check)
         if check["resolution"] <= row["resolution"]:
             raise bad_check(f"the level is not above the ladder's ({row['resolution']})")
         if check["incidence_angle_albedo"] is not row["incidence_angle_albedo"]:
             raise bad_check("it was measured with another albedo law than the ladder")
+    windows = row.get("window_checks", [])
+    if not isinstance(windows, list):
+        raise bad(f"window_checks {windows!r} is not a list")
+    seen = set()
+    for check in windows:
+        if not isinstance(check, Mapping):
+            raise bad(f"window check {check!r} is not a mapping")
+
+        def bad_window(why: str, window: Any = check.get("window")) -> PresetError:
+            return bad(f"window check {window!r}: {why}")
+
+        if check.get("window") not in _CHECKED_WINDOWS:
+            raise bad_window(f"the window is not one of {', '.join(_CHECKED_WINDOWS)}")
+        if check["window"] in seen:
+            raise bad_window("the window is checked twice")
+        seen.add(check["window"])
+        if not _is_positive_number(check.get("duration_days")):
+            raise bad_window(f"duration_days {check.get('duration_days')!r} is not a number > 0")
+        nested = [k for k in ("resolution_checks", "window_checks") if k in check]
+        if nested:
+            raise bad_window(f"it holds {nested[0]} of its own")
+        _check_ladder_row(check, bad_window)
+        if check["resolution"] != row["resolution"]:
+            raise bad_window(f"the level is not the ladder's ({row['resolution']})")
+        if check["incidence_angle_albedo"] is not row["incidence_angle_albedo"]:
+            raise bad_window("it was measured with another albedo law than the ladder")
     return row
 
 
@@ -770,6 +807,9 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     ladder_n, measured = spinup_orbits(model_type, name, accuracy)
     ladder = SPINUP_LADDERS[f"{model_type}/{name}"]
     checks = _resolution_check_lengths(name, ladder, level, accuracy)
+    window_check = _window_check_length(name, ladder, window, accuracy)
+    if window_check is not None:
+        checks.append(window_check)
     orbits = max([ladder_n] + [n for _, n, _ in checks])
     binding = next((c for c in checks if c[1] == orbits), None) if orbits > ladder_n else None
     albedo = ALBEDO_LAW.get(f"{model_type}/{name}")
@@ -825,9 +865,10 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     put("thermal.use_gpu", False, "CPU run. A GPU run goes through GPU admission instead.")
     if "threads" in given:
         put("thermal.threads", given["threads"], "CPU threads chosen.", "user")
+    coverage = _window_coverage(name, window, days, window_check)
     put("thermal.equilibration_orbits", orbits,
         _spinup_reason(f"{model_type}/{name}", name, ladder, accuracy, ladder_n, measured,
-                       checks, binding), "preset")
+                       checks, binding, coverage), "preset")
     put("thermophysical.incidence_angle_albedo", albedo_law, _ALBEDO_REASONS[name][albedo_law])
     put("radiation.enabled", False,
         "A convex sphere has no face that sees another, so no light or heat passes between "
@@ -861,13 +902,14 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     else:
         check, _, check_err = binding
         spinup = (f"{_length_text(name, orbits)}, a lower bound from "
-                  f"{_dates_text(len(check['dates']))} at level {check['resolution']} "
+                  f"{_dates_text(len(check['dates']))} {_check_where(check)} "
                   f"(measured {_k(check_err)} K there; the level-{ladder['resolution']} "
                   f"ladder gives N={ladder_n:g}).")
     header = (f"PTM3D standard setup: {_GLOBAL.title.lower()} {name}, {window} window, "
               f"written by ptm.presets.\n"
               f"Spin-up accuracy criterion {accuracy:g} K (per-face maximum surface "
               f"temperature error): {spinup}\n"
+              + (f"{coverage}\n" if coverage else "") +
               f"{_SPINUP_SCOPE}\n"
               f"Albedo law: {_law_text(name, albedo_law)} (incidence_angle_albedo "
               f"{str(albedo_law).lower()}), status: {albedo['status']}.")
@@ -923,6 +965,74 @@ def _resolution_check_lengths(name: str, ladder: Mapping[str, Any], level: int,
     return out
 
 
+def _window_check_length(name: str, ladder: Mapping[str, Any], window: str,
+                         accuracy: float) -> Optional[Tuple[Mapping[str, Any], float, float]]:
+    """``(check, N, error at N)`` of the ladder's check over a window, or None if it has none.
+
+    N is the shortest settled length of the check (:func:`_shortest_settled`),
+    a lower bound like a resolution check's (:func:`_resolution_check_lengths`).
+
+    Raises
+    ------
+    PresetError
+        If the check was measured over a window of another length, or meets
+        the criterion at no measured N.
+    """
+    check = next((c for c in ladder.get("window_checks", []) if c["window"] == window), None)
+    if check is None:
+        return None
+    days = _window_length(name, window)[0]
+    if check["duration_days"] != days:
+        raise PresetError(
+            f"The spin-up of {_the(name)} was checked over a {_days(check['duration_days'])} d "
+            f"{window} window, but the {window} window is {_days(days)} d, so the check does not "
+            f"apply.")
+    target = accuracy / SPINUP_MARGIN
+    index = _shortest_settled(check["ladder"], target)
+    if index is None:
+        raise PresetError(
+            f"Over the {window} window, a spin-up accuracy of {accuracy:g} K needs a measured "
+            f"error of at most {target:g} K ({SPINUP_MARGIN:g}x margin) there too, but the "
+            f"spin-up over it was measured only from N={_ladder_range(name, check)}, so for "
+            f"this window criteria from "
+            f"{_k_up(SPINUP_MARGIN * check['ladder'][-1]['worst_max_K'])} K up are offered. "
+            f"Lengths outside the measured ladder are not extrapolated.")
+    rung = check["ladder"][index]
+    return check, float(rung["N"]), float(rung["worst_max_K"])
+
+
+def _window_coverage(name: str, window: str, days: float,
+                     window_check: Optional[Tuple[Mapping[str, Any], float, float]]) -> str:
+    """Which window the spin-up length was measured over; empty for the diurnal window.
+
+    ``days``: the window's length; ``window_check``: :func:`_window_check_length`.
+    """
+    if window == "diurnal":
+        return ""
+    day = _days(body_capabilities.solar_day_days(name))
+    if window_check is None:
+        return (f"Spin-up length measured over the {day} d diurnal window only; not checked "
+                f"over this {_days(days)} d {window} window.")
+    check, n, err = window_check
+    return (f"Spin-up length measured over the {day} d diurnal window and checked over the "
+            f"{_days(days)} d {window} window on level {check['resolution']} at "
+            f"{_dates_text(len(check['dates']))} (N={n:g}: {_k(err)} K).")
+
+
+def _check_name(check: Mapping[str, Any]) -> str:
+    """``"level-5 check"`` or ``"seasonal-window check"``."""
+    if "window" in check:
+        return f"{check['window']}-window check"
+    return f"level-{check['resolution']} check"
+
+
+def _check_where(check: Mapping[str, Any]) -> str:
+    """``"at level 5"`` or ``"over the seasonal window on level 3"``."""
+    if "window" in check:
+        return f"over the {check['window']} window on level {check['resolution']}"
+    return f"at level {check['resolution']}"
+
+
 def _rungs_text(rungs: Sequence[Mapping[str, Any]]) -> str:
     """``"N=16 0.19 K, N=32 0.019 K"``."""
     return ", ".join(f"N={r['N']:g} {_k(r['worst_max_K'])} K" for r in rungs)
@@ -931,12 +1041,15 @@ def _rungs_text(rungs: Sequence[Mapping[str, Any]]) -> str:
 def _spinup_reason(key: str, name: str, ladder: Mapping[str, Any], accuracy: float,
                    ladder_n: float, measured: float,
                    checks: Sequence[Tuple[Mapping[str, Any], float, float]],
-                   binding: Optional[Tuple[Mapping[str, Any], float, float]]) -> str:
+                   binding: Optional[Tuple[Mapping[str, Any], float, float]],
+                   coverage: str) -> str:
     """The reason for thermal.equilibration_orbits.
 
     ``ladder_n`` and ``measured``: the ladder's length and its error;
-    ``checks``: :func:`_resolution_check_lengths`; ``binding``: the check
-    whose length is written, or None when the ladder's is.
+    ``checks``: :func:`_resolution_check_lengths` and the window check
+    (:func:`_window_check_length`) that apply; ``binding``: the check whose
+    length is written, or None when the ladder's is; ``coverage``:
+    :func:`_window_coverage`.
     """
     dates = _dates_text(len(ladder["dates"]))
     if binding is None:
@@ -946,7 +1059,7 @@ def _spinup_reason(key: str, name: str, ladder: Mapping[str, Any], accuracy: flo
         check, n, _ = binding
         head = (f"{accuracy:g} K requested; N={n:g}, the larger of N={ladder_n:g} from the "
                 f"ladder ({_k(measured)} K worst over {dates}, {SPINUP_MARGIN:g}x margin) and "
-                f"N={n:g} from the level-{check['resolution']} check, a lower bound from "
+                f"N={n:g} from the {_check_name(check)}, a lower bound from "
                 f"{_dates_text(len(check['dates']))}.")
     text = (f"{head} The error is the largest change of surface temperature at any face and "
             f"output frame against the reference, {ladder['reference']}; measured on icosphere "
@@ -955,6 +1068,8 @@ def _spinup_reason(key: str, name: str, ladder: Mapping[str, Any], accuracy: flo
             f"{_rungs_text(ladder['ladder'])}.")
     if ladder_n == ladder["ladder"][0]["N"]:
         text += f" N={ladder_n:g} is the shortest measured."
+    if coverage:
+        text += " " + coverage
     for check, _, _ in checks:
         text += _resolution_check_text(name, check, accuracy, applies=True)
     return text + _LADDER_NOTES.get(key, "") + " " + _SPINUP_SCOPE
@@ -1018,11 +1133,11 @@ def _preset_warnings(name: str, level: int, ladder_n: float, orbits: float, accu
 
 def _resolution_check_text(name: str, check: Mapping[str, Any], accuracy: float,
                            applies: bool) -> str:
-    """Sentence quoting a resolution check and the length it needs for the criterion.
+    """Sentence quoting a resolution or window check and the length it needs for the criterion.
 
-    ``applies``: the chosen level is at or above the check's, so its length
-    is a lower bound on the length written (the check covers fewer start
-    dates than its ladder).
+    ``applies``: the chosen level is at or above the check's (or the window
+    is the check's), so its length is a lower bound on the length written
+    (the check covers fewer start dates than its ladder).
     """
     dates = check["dates"]
     index = _shortest_settled(check["ladder"], accuracy / SPINUP_MARGIN)
@@ -1033,7 +1148,8 @@ def _resolution_check_text(name: str, check: Mapping[str, Any], accuracy: float,
         outcome = (f"the {accuracy:g} K criterion needs at least {length} there, a lower bound "
                    f"from {_dates_text(len(dates))}" if applies
                    else f"the {accuracy:g} K criterion needed {length} there")
-    return (f" At level {check['resolution']} the spin-up was measured at "
+    where = _check_where(check)
+    return (f" {where[0].upper()}{where[1:]} the spin-up was measured at "
             f"{_dates_text(len(dates))} only ({', '.join(dates)}; reference "
             f"{check['reference']}): {_rungs_text(check['ladder'])}, so {outcome}.")
 
@@ -1068,11 +1184,11 @@ def _window_length(name: str, kind: str) -> Tuple[float, str]:
     """
     day = body_capabilities.solar_day_days(name)
     if kind == "diurnal":
-        return day, (f"One solar day of {_the(name)} (the engine's {day:g} d day, from its "
+        return day, (f"One solar day of {_the(name)} (the engine's {_days(day)} d day, from its "
                      f"body table).")
     if name == "Moon":
         return MOON_ECLIPSE_YEAR_DAYS, (
-            f"One eclipse year ({MOON_ECLIPSE_YEAR_DAYS:g} d): the Moon's equator is tilted "
+            f"One eclipse year ({_days(MOON_ECLIPSE_YEAR_DAYS)} d): the Moon's equator is tilted "
             f"1.5 deg to the ecliptic about the line of nodes of its orbit, which regresses, so "
             f"the Sun's latitude on the Moon repeats each time the Sun returns to the same node, "
             f"not each calendar year. The solar distance cycles over 365.26 d, so the window "
@@ -1080,15 +1196,17 @@ def _window_length(name: str, kind: str) -> Tuple[float, str]:
     year = body_capabilities.heliocentric_period_days(name)
     if year <= day:
         raise PresetError(
-            f"{name} has no seasonal window: its year ({year:g} d) is shorter than its solar "
-            f"day ({day:g} d), so one solar day already spans the whole range of solar distance "
-            f"(and the Sun stays near its equator). Use the diurnal window.")
+            f"{name} has no seasonal window: its year ({_days(year)} d) is shorter than its "
+            f"solar day ({_days(day)} d), so one solar day already spans the whole range of "
+            f"solar distance (and the Sun stays near its equator). Use the diurnal window.")
     if body_capabilities.capability_for(name)["year_days"] != year:
         raise PresetError(_SEASONAL_REFUSED.get(name, (
-            f"{name}'s seasons follow its planet's {year:g} d orbit, but the engine sizes the "
-            f"ground column and the spin-up from its {day:g} d day, so a one-year run would not "
-            f"represent the seasonal temperature wave. Use a custom window if you need one.")))
-    return year, f"One orbit of {name} around the Sun ({year:g} d, {year / day:,.0f} solar days)."
+            f"{name}'s seasons follow its planet's {_days(year)} d orbit, but the engine sizes "
+            f"the ground column and the spin-up from its {_days(day)} d day, so a one-year run "
+            f"would not represent the seasonal temperature wave. Use a custom window if you "
+            f"need one.")))
+    return year, (f"One orbit of {name} around the Sun ({_days(year)} d, {year / day:,.0f} solar "
+                  f"days).")
 
 
 def _body_name(body: Any) -> str:
