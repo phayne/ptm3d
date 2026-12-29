@@ -49,7 +49,8 @@ from ptm import run as engine_run
 
 from .library import _run_id
 
-__all__ = ["CONFIG_NAME", "JOB_CHOICES", "NewModel", "RUN_FOLDER", "SetupError", "WALL_TEXT"]
+__all__ = ["CONFIG_NAME", "JOB_CHOICES", "NewModel", "RUN_FOLDER", "SetupError", "WALL_TEXT",
+           "choice_keys", "choice_units"]
 
 #: File name of the config in a job's folder.
 CONFIG_NAME = "config.yaml"
@@ -62,7 +63,7 @@ RUN_FOLDER = "run"
 JOB_CHOICES = ("output_directory",)
 
 #: What the page says about the wall time before a run: it is timed from the run, never predicted.
-WALL_TEXT = "unknown until the first step completes"
+WALL_TEXT = "not predicted; the monitor shows time left in each phase once the run starts"
 
 #: Seconds a submit waits for the job's supervisor to start the engine.
 START_TIMEOUT_S = 30.0
@@ -96,6 +97,42 @@ def _plain(value: Any) -> Any:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def choice_keys(choices) -> Dict[str, Optional[str]]:
+    """The engine key each choice sets, found by name in :func:`ptm.config.schema`.
+
+    A choice sets the one schema key whose last name part is the choice's
+    name (``duration_days`` sets the key ending in ``.duration_days``). A
+    choice with no such key, or with more than one, gets None.
+
+    Parameters
+    ----------
+    choices : iterable of str
+        Choice names of a model type.
+
+    Returns
+    -------
+    dict
+        Choice name to dotted key, or None.
+    """
+    specs = ptm_config.schema()
+    out = {}
+    for name in choices:
+        keys = [k for k in specs if k.rsplit(".", 1)[-1] == name]
+        out[name] = keys[0] if len(keys) == 1 else None
+    return out
+
+
+def choice_units(choices) -> Dict[str, str]:
+    """The schema's unit of the key each choice sets (:func:`choice_keys`), or "".
+
+    A choice that sets no key gets "": the page then shows only a unit the
+    name itself carries (``spinup_accuracy_K``).
+    """
+    specs = ptm_config.schema()
+    return {name: specs[key].units if key else ""
+            for name, key in choice_keys(choices).items()}
 
 
 class NewModel:
@@ -160,8 +197,9 @@ class NewModel:
         dict
             ``model_types``: each with ``id``, ``title``, ``summary``,
             ``choices`` (those the page asks for), ``window_choices`` (those
-            a window sets, asked for only when the window leaves them open)
-            and ``bodies`` (each with its ``defaults`` and ``windows``).
+            a window sets, asked for only when the window leaves them open),
+            ``choice_units`` (see :func:`choice_units`) and ``bodies`` (each
+            with its ``defaults`` and ``windows``).
             ``run``: whether this server launches jobs, and why not.
             ``wall``: what the page says about the wall time.
         """
@@ -179,6 +217,7 @@ class NewModel:
             types.append({"id": mt.id, "title": mt.title, "summary": mt.summary,
                           "choices": asked,
                           "window_choices": [c for c in asked if c in window_fields],
+                          "choice_units": choice_units(asked),
                           "bodies": bodies})
         return {"model_types": types, "run": self.run_state(), "wall": WALL_TEXT}
 

@@ -40,17 +40,27 @@ function showAlert(error) {
   box.hidden = !error;
 }
 
-// The unit of a choice whose name ends in one (ptm.presets writes a unit as a last part that
-// starts with a capital, e.g. a criterion in K), or '' if the name carries none.
-function unitOf(name) {
+// The unit a choice name ends in (ptm.presets writes a unit as a last part that starts with a
+// capital, e.g. a criterion in K), or '' if the name carries none.
+function nameUnit(name) {
   const last = name.split('_').pop();
   return name.includes('_') && /^[A-Z]/.test(last) ? last : '';
 }
 
-// A choice name as a label: words, first letter capital, the unit in parentheses.
-function label(name) {
-  const unit = unitOf(name);
-  const words = (unit ? name.slice(0, -unit.length - 1) : name).replace(/_/g, ' ');
+// The unit of a choice of model type mt: the one in its name, else the schema's unit of the
+// engine key it sets (choice_units from the server), else ''.
+function unitOf(mt, name) {
+  return nameUnit(name) || (mt && mt.choice_units && mt.choice_units[name]) || '';
+}
+
+// A name as a label: words, first letter capital, the unit (if given) in parentheses. A last
+// name part that is the unit, or spells it out (duration_days in d: "Duration (d)"), is not
+// repeated in the words.
+function label(name, unit = '') {
+  const parts = name.split('_');
+  const last = parts[parts.length - 1];
+  if (parts.length > 1 && (nameUnit(name) || (unit && last.startsWith(unit)))) parts.pop();
+  const words = parts.join(' ');
   return words.charAt(0).toUpperCase() + words.slice(1) + (unit ? ` (${unit})` : '');
 }
 
@@ -179,9 +189,10 @@ function renderChoices() {
   for (const name of mt.choices) {
     const setByWindow = mt.window_choices.includes(name) && win[name] !== null;
     const row = el('label', 'choice');
-    row.appendChild(el('span', 'cname', label(name)));
+    const unit = unitOf(mt, name) ? ` ${unitOf(mt, name)}` : '';
+    row.appendChild(el('span', 'cname', label(name, unitOf(mt, name))));
     if (setByWindow) {
-      row.appendChild(el('span', 'val', shown(win[name])));
+      row.appendChild(el('span', 'val', shown(win[name]) + unit));
       row.appendChild(el('span', 'muted small', `set by the ${win.kind} window`));
     } else {
       const input = el('input');
@@ -190,7 +201,6 @@ function renderChoices() {
       input.dataset.choice = name;
       input.value = before[name] || '';
       const preset = entry.defaults[name];
-      const unit = unitOf(name) ? ` ${unitOf(name)}` : '';
       input.placeholder = preset === undefined ? 'preset decides' : shown(preset);
       row.appendChild(input);
       row.appendChild(el('span', 'muted small',

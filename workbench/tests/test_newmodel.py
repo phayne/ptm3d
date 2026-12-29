@@ -194,6 +194,8 @@ def test_presets_and_schema_are_ptm(tmp):
                    for w in b["windows"] if not w["offered"]]
         assert refused and all(w["reason"] for _, w in refused)
         assert got["wall"] == newmodel.WALL_TEXT
+        # Before a run the wall time is not predicted; the monitor times each phase once it runs
+        assert newmodel.WALL_TEXT.startswith("not predicted") and "monitor" in newmodel.WALL_TEXT
 
         status, sch = call(server, "/api/schema")
         assert status == 200
@@ -208,6 +210,56 @@ def test_presets_and_schema_are_ptm(tmp):
         assert sch["not_offered"] == list(config.VF_METHOD_KEYS)
     finally:
         stop_server(server)
+
+
+def test_choice_units_are_those_of_the_key_the_choice_sets(tmp):
+    """A choice's unit is the schema unit of the one key the preset writes when it is given.
+
+    Falsifier for the unit rule: the leaf-name match must pick exactly the key whose row
+    the preset marks "user" when the choice is given, and duration_days must come out in d.
+    """
+    specs = config.schema()
+    server, _, _ = start(tmp)
+    try:
+        status, got = call(server, "/api/presets")
+        assert status == 200
+        for mt_json in got["model_types"]:
+            mt = next(m for m in presets.model_types() if m.id == mt_json["id"])
+            units = mt_json["choice_units"]
+            assert units == newmodel.choice_units(mt_json["choices"])
+            assert set(units) == set(mt_json["choices"])
+            body = mt_json["bodies"][0]["name"]
+            defaults = mt.defaults(body)
+            sample = {"threads": 2, "duration_days": 1.5, "timesteps": 36}
+            for name in mt_json["choices"]:
+                value = defaults.get(name, sample.get(name))
+                assert value is not None, name
+                given = {name: value}
+                window = "custom" if name in mt_json["window_choices"] else "diurnal"
+                if window == "custom" and name != "duration_days":
+                    given["duration_days"] = sample["duration_days"]
+                setup = presets.build(mt.id, body=body, window=window, choices=given)
+                user = [k for k, _, src, _ in setup.changed
+                        if src == "user" and k.rsplit(".", 1)[-1] == name]
+                assert len(user) <= 1, (name, user)
+                assert newmodel.choice_keys([name])[name] == (user[0] if user else None), name
+                assert units[name] == (specs[user[0]].units if user else ""), name
+            assert units.get("duration_days") == "d", units
+    finally:
+        stop_server(server)
+    # Two keys with the choice's name: the page cannot tell which one, so no key and no unit
+    real = config.schema()
+    name = "duration_days"
+    key = newmodel.choice_keys([name])[name]
+    twin = "zz_twin." + name
+    patched = dict(real, **{twin: real[key]})
+    saved = newmodel.ptm_config.schema
+    newmodel.ptm_config.schema = lambda: patched
+    try:
+        assert newmodel.choice_keys([name]) == {name: None}
+        assert newmodel.choice_units([name]) == {name: ""}
+    finally:
+        newmodel.ptm_config.schema = saved
 
 
 def test_review_equals_presets_plan_and_estimate(tmp):

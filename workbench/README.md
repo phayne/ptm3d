@@ -119,8 +119,10 @@ the source and the reason, the issues `ptm.config.validate` found (an error
 blocks the run), the command and environment from `ptm.jobs.plan`, the
 engine binary and whether it was built from its checkout's HEAD, the input
 files with their SHA-256, the size from `ptm.estimate` (the wall time is
-unknown until the first step completes), and a Python script that writes
-the same config bytes and prints the same command.
+not predicted; the monitor shows the time left in each phase once the run
+starts), and a Python script that writes the same config bytes and prints
+the same command. Choice labels and values carry the unit of the engine key
+the choice sets, from `ptm.config.schema`.
 
 Run writes the config to `DIR/<name>/config.yaml`, exactly as reviewed, and
 launches it with `ptm.jobs.submit` into `DIR/<name>/run`; the monitor then
