@@ -1025,7 +1025,7 @@ def test_advanced_refusals_server_side(tmp):
         assert status == 400 and "edits" in out["error"], out
         assert tree(root) == before
 
-        # A raise-only key lowered below what the preset wrote (as a terrain setup writes it)
+        # A raise-only key lowered below what the preset wrote (no offered setup writes one yet)
         key = "radiation.max_neighbors"
         real_build, saved = presets.build, config.VF_KEYS_ALLOWED_ABOVE_DEFAULT
         floor = config.schema()[key].default * 4

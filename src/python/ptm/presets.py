@@ -442,8 +442,9 @@ def model_types(body: Optional[str] = None) -> List[ModelType]:
 
 
 #: Keys a setup may write that an edit of its config may raise but never
-#: lower (:meth:`Setup.check`): radiation.max_neighbors, which a terrain
-#: setup raises so that no face's view factor is cut off.
+#: lower (:meth:`Setup.check`): radiation.max_neighbors, which a setup that plans a
+#: view-factor build would raise so that no face's view factor is cut off. No model
+#: type offered now writes it; the rule is generic.
 RAISE_ONLY_KEYS: Tuple[str, ...] = ("radiation.max_neighbors",)
 
 #: Source of a key set by :meth:`Setup.with_edits` (the Advanced editor).
@@ -512,7 +513,7 @@ _SPINUP_ALLOWED = {
 }
 
 # Keys of the lead-in, by which a run starts before its window and its statistics skip
-# the steps before it (a terrain setup writes them). Locked when a preset writes them.
+# the steps before it. No model type offered now writes them; locked when a preset does.
 _LEAD_IN_KEYS = ("simulation.start_time_offset_seconds", "thermal.integration_days",
                  "thermal.integration_steps", "thermal.integration_offset_days",
                  "thermal.integration_offset_steps")
@@ -522,8 +523,8 @@ _LEAD_IN_LOCK = ("set by the setup's lead-in, which starts the run before the wi
 # Keys locked because an edit would undo a choice of the setup form by another route.
 _START_LOCK = ("chosen in the setup form: the window start (choice start_time); this offset "
                "would move the run's start away from it")
-_MESH_LOCK = ("the mesh is chosen in the setup form (the icosphere level, or a terrain mesh and "
-              "its place); this key would load, move or scale another one")
+_MESH_LOCK = ("the mesh is the icosphere level chosen in the setup form; this key would "
+              "load, move or scale another one")
 _BYPASS_LOCKS = {
     "simulation.start_time_offset_seconds": _START_LOCK,
     "mesh.import_file": _MESH_LOCK, "mesh.occluder_file": _MESH_LOCK,
@@ -546,8 +547,8 @@ _RADIATION_LOCK = "set by the model type, with radiation.enabled: {reason}"
 _GPU_LOCKED_KEYS = ("thermal.gpu_column_precision", "thermal.gpu_flux_forcing",
                     "thermal.gpu_rethermal")
 _GPU_LOCK = "a GPU solver option, held at its engine default by the setups"
-# The partner limit of a view-factor build, before a setup may raise it.
-_MAX_NEIGHBORS_LOCK = ("raised by the terrain setup; not editable here ("
+# The partner limit of a view-factor build, while no setup offered raises it.
+_MAX_NEIGHBORS_LOCK = ("not editable in setup ("
                        + config.VF_NOT_OFFERED + ")")
 #: Said of a max_neighbors raise in the review's one warning: a raise is warned about (the
 #: only reason to raise the cap is that it may be limiting), and changes nothing otherwise.
@@ -1479,8 +1480,8 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     return Setup(model_type, name, where, window, given, cfg, changed, issues, header)
 
 
-_CADENCE_WHY = ("a smooth sphere has no brief sunlit flashes behind horizons, so the "
-                "terrain cadence advisor does not apply.")
+_CADENCE_WHY = ("a smooth sphere has no brief sunlit flashes behind horizons, so no "
+                "shorter output step is needed to catch them.")
 
 
 def _resolution_check_lengths(name: str, ladder: Mapping[str, Any], level: int,
