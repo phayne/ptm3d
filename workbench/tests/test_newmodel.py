@@ -71,7 +71,7 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python" / "tests"))
 import ptm                                                      # noqa: E402
 from ptm import config, jobs, presets                           # noqa: E402
 from ptm_workbench import newmodel                              # noqa: E402
-from ptm_workbench.library import Library                       # noqa: E402
+from ptm_workbench.library import Library, scrub_paths          # noqa: E402
 from ptm_workbench.monitor import state as mstate               # noqa: E402
 from ptm_workbench.monitor.server import MonitorServer          # noqa: E402
 from ptm_workbench.server import STATIC_DIR, TOKEN_HEADER       # noqa: E402
@@ -100,6 +100,24 @@ MT = presets.model_types()[0]
 BODY = MT.bodies[0]
 WINDOW = next(w.kind for w in MT.windows(BODY) if w.offered and w.duration_days is not None)
 LEVEL = int(MT.defaults(BODY)["resolution"]) - 1
+
+
+def place_of(mt):
+    """``where`` for a setup of a model type: None for a whole body, else a place in its syntax."""
+    place = mt.place()
+    if place is None:
+        return None
+    assert place["syntax"] == "LAT,LON", place
+    return "0,0"
+
+
+def build_or_refusal(mt, body, window, choices):
+    """``(setup, None)``, or ``(None, message)`` when ptm refuses the setup (e.g. no ladder)."""
+    try:
+        return presets.build(mt.id, body=body, where=place_of(mt), window=window,
+                             choices=choices), None
+    except presets.PresetError as exc:
+        return None, str(exc)
 
 
 def request(name=None, **choices):
@@ -227,7 +245,7 @@ def test_choice_units_are_those_of_the_key_the_choice_sets(tmp):
     the preset marks "user" when the choice is given, and duration_days must come out in d.
     """
     specs = config.schema()
-    server, _, _ = start(tmp)
+    server, root, _ = start(tmp)
     try:
         status, got = call(server, "/api/presets")
         assert status == 200
@@ -240,19 +258,37 @@ def test_choice_units_are_those_of_the_key_the_choice_sets(tmp):
             defaults = mt.defaults(body)
             sample = {"threads": 2, "duration_days": 1.5, "timesteps": 36}
             for name in mt_json["choices"]:
-                value = defaults.get(name, sample.get(name))
-                assert value is not None, name
+                # A choice with neither a default nor a sample (a file to name): text that
+                # names nothing, which ptm refuses, so its refusal through the review is checked
+                value = defaults.get(name, sample.get(name, f"no_such_{name}"))
                 given = {name: value}
                 window = "custom" if name in mt_json["window_choices"] else "diurnal"
                 if window == "custom" and name != "duration_days":
                     given["duration_days"] = sample["duration_days"]
-                setup = presets.build(mt.id, body=body, window=window, choices=given)
+                setup, refusal = build_or_refusal(mt, body, window, given)
+                if setup is None:
+                    # A model type ptm refuses here: the page shows ptm's refusal, and the
+                    # unit is still the schema's (by the leaf rule)
+                    body_json = {"model_type": mt.id, "body": body, "window": window,
+                                 "choices": given}
+                    if place_of(mt) is not None:
+                        body_json["where"] = place_of(mt)
+                    status, out = call(server, "/api/setup/build", "POST", body=body_json)
+                    # The server takes absolute paths out of what it sends (scrub_paths)
+                    assert status == 422 and out["error"] == scrub_paths(refusal, root), \
+                        (status, out)
+                    key = newmodel.choice_keys([name])[name]
+                    assert units[name] == (specs[key].units if key else ""), name
+                    print(f"  note: {mt.id} on {body} refused by ptm ({refusal[:60]}...); "
+                          f"its review refusal checked instead")
+                    continue
                 user = [k for k, _, src, _ in setup.changed
                         if src == "user" and k.rsplit(".", 1)[-1] == name]
                 assert len(user) <= 1, (name, user)
                 assert newmodel.choice_keys([name])[name] == (user[0] if user else None), name
                 assert units[name] == (specs[user[0]].units if user else ""), name
-            assert units.get("duration_days") == "d", units
+            if "duration_days" in units:
+                assert units["duration_days"] == "d", units
     finally:
         stop_server(server)
     # Two keys with the choice's name: the page cannot tell which one, so no key and no unit
@@ -573,7 +609,9 @@ def forbidden_literals():
     # The edit rules of the Advanced editor and their texts are ptm's
     texts.update({config.VF_NOT_OFFERED, presets.ADVANCED_SOURCE,
                   presets._FORM_LOCK.split("{")[0], presets._JOB_LOCK[:40],      # noqa: SLF001
-                  presets._SPINUP_LOCK[:40]})                                    # noqa: SLF001
+                  presets._SPINUP_LOCK[:40], presets._LEAD_IN_LOCK[:40],         # noqa: SLF001
+                  presets._MESH_LOCK[:40], presets._GPU_LOCK[:40],                # noqa: SLF001
+                  presets._NOT_TESTED})                                           # noqa: SLF001
     for mt in presets.model_types():
         texts.update({mt.id, mt.title, mt.summary[:40]})
         for body in mt.bodies:
@@ -590,7 +628,9 @@ def forbidden_literals():
                 numbers.update(_number_forms(w.duration_days))
                 numbers.update(_number_forms(w.timesteps))
                 if w.offered and w.duration_days is not None:
-                    setup = presets.build(mt.id, body=body, window=w.kind)
+                    setup, _ = build_or_refusal(mt, body, w.kind, {})
+                    if setup is None:
+                        continue
                     texts.add(setup.header[:40])
                     for key, value, source, reason in setup.changed:
                         numbers.update(_number_forms(value))
@@ -1025,6 +1065,96 @@ def test_advanced_page_wiring(tmp):
     assert "parseChoice" not in body and "parseFloat" not in body and "parseInt" not in body
     for field in ("editable", "locked", "minimum"):
         assert f"k.{field}" in body, field
+
+
+def test_where_comes_from_the_model_type(tmp):
+    """PTM-1394: the page asks for a place when the model type is put at one, and passes it on."""
+    server, root, _ = start(tmp)
+    seen = []
+    real_build = presets.build
+
+    def recording_build(*args, **kwargs):
+        seen.append(kwargs.get("where"))
+        return real_build(*args, **kwargs)
+    try:
+        status, got = call(server, "/api/presets")
+        for mt_json, mt in zip(got["model_types"], presets.model_types()):
+            assert mt_json["where"] == mt.place(), mt_json["where"]
+        newmodel.presets.build = recording_build
+        # A whole body: where may be left out, or given as ptm takes it
+        status, out = call(server, "/api/setup/build", "POST", body=request())
+        assert status == 200 and seen[-1] is None, out
+        status, out = call(server, "/api/setup/build", "POST", body=dict(request(), where="global"))
+        assert status == 200 and seen[-1] == "global" and out["setup"]["where"] == "global", out
+        # A place given for a whole body: ptm's refusal, as it says it
+        status, out = call(server, "/api/setup/build", "POST", body=dict(request(), where="10,20"))
+        assert seen[-1] == "10,20" and status == 422, out
+        try:
+            real_build(MT.id, body=BODY, where="10,20", window=WINDOW, choices={"resolution": LEVEL})
+            raise AssertionError("a global body accepted a place")
+        except presets.PresetError as exc:
+            assert out["error"] == str(exc), out
+        status, out = call(server, "/api/setup/build", "POST", body=dict(request(), where=12))
+        assert status == 400 and "where" in out["error"], out
+    finally:
+        newmodel.presets.build = real_build
+        stop_server(server)
+    script = (STATIC_DIR / "js" / "newmodel.js").read_text()
+    assert "mt.where" in script and "request.where" in script
+    # A choice that sets no engine key of a built-in body has no key and no unit
+    assert newmodel.choice_keys(["mesh_file"]) == {"mesh_file": None}
+
+
+def test_missing_input_blocks_run(tmp):
+    """F8: an input file that does not exist is named at the review and blocks Run."""
+    key = "thermal.heat_flow_mask_file"
+    absent = tmp / "absent_mask.idx"
+    server, root, _ = start(tmp)
+    try:
+        body = dict(request("mask", threads=1), edits={key: str(absent)})
+        status, got = call(server, "/api/setup/build", "POST", body=body)
+        assert status == 200, got
+        assert not got["run"]["possible"], got["run"]
+        hit = [b for b in got["run"]["blocked_by"] if b.startswith("input file missing")]
+        assert len(hit) == 1 and key in hit[0] and str(absent) in hit[0], got["run"]
+        before = tree(root)
+        status, out = call(server, "/api/setup/submit", "POST",
+                           body=dict(body, sha256=got["sha256"]))
+        assert status == 409 and "input file missing" in out["error"], out
+        assert tree(root) == before, "a refused run writes nothing"
+        absent.write_bytes(b"\x00" * 8)
+        status, got = call(server, "/api/setup/build", "POST", body=body)
+        assert not [b for b in got["run"]["blocked_by"] if b.startswith("input file missing")]
+    finally:
+        stop_server(server)
+
+
+def test_tested_edit_review_says_not_tested(tmp):
+    """F1/F7 through the server: one warning lists the edits, the header says NOT TESTED,
+    and a placeholder value says what it means."""
+    edits = {"thermophysical.incidence_angle_albedo": "true", "output.write_raw_stats": "true"}
+    server, root, _ = start(tmp)
+    try:
+        status, got = call(server, "/api/setup/build", "POST",
+                           body=dict(request(threads=1), edits=edits))
+        assert status == 200, got
+        setup = presets.build(MT.id, body=BODY, window=WINDOW,
+                              choices={"resolution": LEVEL, "threads": 1}).with_edits(
+                                  edits, text=True)
+        assert got["header"] == setup.header and "NOT TESTED" in got["header"]
+        notes = [i for i in got["issues"] if "not checked" in i["message"].lower()]
+        assert len(notes) == 1 and "incidence_angle_albedo" in notes[0]["message"], notes
+        assert "write_raw_stats" not in notes[0]["message"]
+        assert got["run"]["possible"], "a warning does not block Run"
+        rows = {k["key"]: k for k in got["keys"]}
+        for state in setup.key_states():
+            assert rows[state.key]["meaning"] == state.meaning, state.key
+        assert rows["thermal.geothermal_heat_flow"]["meaning"] == \
+            config.placeholder_meaning("thermal.geothermal_heat_flow", -1.0) != ""
+    finally:
+        stop_server(server)
+    script = (STATIC_DIR / "js" / "newmodel.js").read_text()
+    assert "k.meaning" in script
 
 
 def main() -> int:

@@ -70,7 +70,7 @@ START_TIMEOUT_S = 30.0
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,99}")
 _SHA256 = re.compile("[0-9a-f]{%d}" % (2 * hashlib.sha256().digest_size))
-_REQUEST_KEYS = ("model_type", "body", "window", "choices", "edits", "name", "sha256")
+_REQUEST_KEYS = ("model_type", "body", "where", "window", "choices", "edits", "name", "sha256")
 
 
 class SetupError(Exception):
@@ -104,7 +104,10 @@ def choice_keys(choices) -> Dict[str, Optional[str]]:
 
     A choice sets the one schema key whose last name part is the choice's
     name (``duration_days`` sets the key ending in ``.duration_days``). A
-    choice with no such key, or with more than one, gets None.
+    choice with no such key, or with more than one, gets None. Keys the
+    engine reads only under a condition the schema states (``read_when``,
+    the ``generic_body`` keys, read only for a generic body) are not
+    candidates: a preset sets up a built-in body.
 
     Parameters
     ----------
@@ -119,7 +122,8 @@ def choice_keys(choices) -> Dict[str, Optional[str]]:
     specs = ptm_config.schema()
     out = {}
     for name in choices:
-        keys = [k for k in specs if k.rsplit(".", 1)[-1] == name]
+        keys = [k for k, spec in specs.items()
+                if k.rsplit(".", 1)[-1] == name and not spec.read_when]
         out[name] = keys[0] if len(keys) == 1 else None
     return out
 
@@ -198,8 +202,10 @@ class NewModel:
             ``model_types``: each with ``id``, ``title``, ``summary``,
             ``choices`` (those the page asks for), ``window_choices`` (those
             a window sets, asked for only when the window leaves them open),
-            ``choice_units`` (see :func:`choice_units`) and ``bodies`` (each
-            with its ``defaults`` and ``windows``).
+            ``choice_units`` (see :func:`choice_units`), ``where`` (how a setup
+            is put at a place on the body, :meth:`ptm.presets.ModelType.place`;
+            None for a whole body) and ``bodies`` (each with its ``defaults``
+            and ``windows``).
             ``run``: whether this server launches jobs, and why not.
             ``wall``: what the page says about the wall time.
         """
@@ -218,6 +224,7 @@ class NewModel:
                           "choices": asked,
                           "window_choices": [c for c in asked if c in window_fields],
                           "choice_units": choice_units(asked),
+                          "where": mt.place(),
                           "bodies": bodies})
         return {"model_types": types, "run": self.run_state(), "wall": WALL_TEXT}
 
@@ -231,8 +238,9 @@ class NewModel:
 
     # --- review --------------------------------------------------------------------------
 
-    def _parse(self, body: Any, submit: bool
-               ) -> Tuple[str, str, str, Dict[str, Any], Dict[str, str], Optional[str]]:
+    def _parse(self, body: Any, submit: bool) -> Tuple[str, str, Optional[str], str,
+                                                       Dict[str, Any], Dict[str, str],
+                                                       Optional[str]]:
         if not isinstance(body, dict):
             raise SetupError(400, "a setup request is a JSON object")
         unknown = sorted(set(body) - set(_REQUEST_KEYS))
@@ -241,6 +249,9 @@ class NewModel:
         for field in ("model_type", "body", "window"):
             if not isinstance(body.get(field), str) or not body[field]:
                 raise SetupError(400, f"the setup request needs {field} (text)")
+        where = body.get("where")
+        if where is not None and not isinstance(where, str):
+            raise SetupError(400, "where must be text, as the model type describes it")
         choices = body.get("choices", {})
         if not isinstance(choices, dict):
             raise SetupError(400, "choices must be a JSON object")
@@ -264,7 +275,8 @@ class NewModel:
                                   "starting with a letter or digit")
         if submit and name is None:
             raise SetupError(400, "a run needs the job name shown in the review")
-        return body["model_type"], body["body"], body["window"], dict(choices), dict(edits), name
+        return (body["model_type"], body["body"], where, body["window"], dict(choices),
+                dict(edits), name)
 
     def _free_name(self, setup: presets.Setup) -> str:
         """First job name not taken under the root, from the body and window."""
@@ -275,11 +287,12 @@ class NewModel:
             name = f"{stem}_{k}"
         return name
 
-    def _setup(self, model_type: str, body: str, window: str, choices: Dict[str, Any],
-               edits: Dict[str, str]) -> presets.Setup:
+    def _setup(self, model_type: str, body: str, where: Optional[str], window: str,
+               choices: Dict[str, Any], edits: Dict[str, str]) -> presets.Setup:
         """The preset's setup, with the Advanced edits (text as typed) applied by ``ptm``."""
         try:
-            setup = presets.build(model_type, body=body, window=window, choices=choices)
+            setup = presets.build(model_type, body=body, where=where, window=window,
+                                  choices=choices)
             return setup.with_edits(edits, text=True) if edits else setup
         except presets.PresetError as exc:
             raise SetupError(422, str(exc)) from None
@@ -309,6 +322,14 @@ class NewModel:
         planned.config = config_path
         return planned
 
+    @staticmethod
+    def _missing_inputs(planned: jobs.Plan) -> list:
+        """Input files of a plan that do not exist, each as a sentence; none for a view-factor
+        file, which the first run writes."""
+        return [f"input file missing: {e['key']} = {e['value']!r} resolves to {e['path']}, "
+                f"which does not exist" for e in planned.record.get("inputs", [])
+                if e.get("status") == "absent" and not e.get("role", "").startswith("view factors")]
+
     def review(self, body: Any) -> Dict[str, Any]:
         """Everything about a setup before it runs.
 
@@ -316,7 +337,8 @@ class NewModel:
         ----------
         body : dict
             ``model_type``, ``body``, ``window``, ``choices`` (as
-            :func:`ptm.presets.build` takes them), optionally ``edits``
+            :func:`ptm.presets.build` takes them), ``where`` (text, for a model
+            type put at a place: ``ModelType.place``), optionally ``edits``
             (``{key: text}``, the Advanced editor's edits, each the YAML
             text typed for the key, applied by
             :meth:`ptm.presets.Setup.with_edits`) and ``name`` (the job's
@@ -334,7 +356,8 @@ class NewModel:
             (:meth:`ptm.sizing.Estimate.as_dict`, wall time unknown);
             ``script`` (Python that writes the same config bytes and prints
             the same plan); ``run`` (whether Run is possible, and what blocks
-            it).
+            it: an error issue, a plan refusal, an input file that does not
+            exist, a folder in use, or a server that does not launch).
 
         Raises
         ------
@@ -342,8 +365,9 @@ class NewModel:
             For a malformed request (400), or choices or edits ``ptm``
             refuses (422).
         """
-        model_type, body_name, window, choices, edits, name = self._parse(body, submit=False)
-        setup = self._setup(model_type, body_name, window, choices, edits)
+        model_type, body_name, where, window, choices, edits, name = self._parse(body,
+                                                                                 submit=False)
+        setup = self._setup(model_type, body_name, where, window, choices, edits)
         name = name or self._free_name(setup)
         folder = self.root / name
         config_path, run_dir = folder / CONFIG_NAME, folder / RUN_FOLDER
@@ -363,6 +387,7 @@ class NewModel:
         blocked = [f"{i['severity']} on {i['key']}: {i['message']}" for i in issues
                    if i["severity"] == "error"]
         blocked += [f"{r.check}: {r.message}" for r in planned.refusals]
+        blocked += self._missing_inputs(planned)
         exists = folder.exists() and not self._only_same_config(folder, text)
         if exists:
             blocked.append(f"the folder {name} already holds files; choose another job name")
@@ -389,8 +414,9 @@ class NewModel:
         ``has_default``, ``default``, ``doc``, ``units`` and ``read_when``;
         the setup's ``value`` (``has_value`` False where the key has no
         value), ``written`` (the config writes it), ``source``, ``reason``,
-        ``edited`` (by an Advanced edit), ``preset_value``; and whether an edit
-        may set it: ``editable``, ``locked`` (why not) and ``minimum``.
+        ``edited`` (by an Advanced edit), ``preset_value``, ``meaning`` (what a
+        placeholder value stands for, or ""); and whether an edit may set it:
+        ``editable``, ``locked`` (why not) and ``minimum``.
         """
         specs = ptm_config.schema()
         written = {key for key, *_ in setup.changed}
@@ -408,6 +434,7 @@ class NewModel:
                 "edited": state.source == presets.ADVANCED_SOURCE,
                 "preset_value": (None if state.preset_value is ptm_config.NO_DEFAULT
                                  else state.preset_value),
+                "meaning": state.meaning,
                 "editable": state.editable, "locked": state.locked, "minimum": state.minimum})
         return out
 
@@ -477,17 +504,19 @@ class NewModel:
         SetupError
             403 without ``allow_run``; 400 for a malformed request; 422 for
             choices or edits ``ptm`` refuses; 409 when the config differs from the
-            one reviewed, an issue is an error, the folder holds other files,
-            or :func:`ptm.jobs.submit` refuses the job.
+            one reviewed, an issue is an error, an input file does not exist,
+            the folder holds other files, or :func:`ptm.jobs.submit` refuses
+            the job.
         """
         if not self.allow_run:
             raise SetupError(403, self.run_state()["note"])
-        model_type, body_name, window, choices, edits, name = self._parse(body, submit=True)
+        model_type, body_name, where, window, choices, edits, name = self._parse(body,
+                                                                                 submit=True)
         seen = body.get("sha256")
         if not isinstance(seen, str) or not _SHA256.fullmatch(seen):
             raise SetupError(400, "a run needs sha256, the SHA-256 of the config the page "
                                   "showed")
-        setup = self._setup(model_type, body_name, window, choices, edits)
+        setup = self._setup(model_type, body_name, where, window, choices, edits)
         text = setup.dumps()
         if _sha256(text) != seen:
             raise SetupError(409, "The config built now differs from the one shown (SHA-256 "
@@ -499,6 +528,9 @@ class NewModel:
                 f"{i.key}: {i.message} {i.action}" for i in errors))
         folder = self.root / name
         config_path, run_dir = folder / CONFIG_NAME, folder / RUN_FOLDER
+        missing = self._missing_inputs(self._plan(text, config_path, run_dir))
+        if missing:
+            raise SetupError(409, "Not launched: " + "; ".join(missing))
         with self._lock:
             if folder.exists() and not self._only_same_config(folder, text):
                 raise SetupError(409, f"The folder {name} already holds files; a job is made "

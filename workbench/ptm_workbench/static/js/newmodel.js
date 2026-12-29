@@ -185,9 +185,24 @@ function renderChoices() {
   $('step-choices').hidden = !win;
   const box = $('choices');
   const before = {};
-  for (const input of box.querySelectorAll('input')) before[input.dataset.choice] = input.value;
+  for (const input of box.querySelectorAll('input[data-choice]')) before[input.dataset.choice] = input.value;
+  const placeBefore = box.querySelector('input[data-place]');
   box.replaceChildren();
   if (!win) return;
+  // A model type put at a place on the body asks for it (the server's description of where)
+  if (mt.where) {
+    const row = el('label', 'choice');
+    row.appendChild(el('span', 'cname', mt.where.text));
+    const input = el('input');
+    input.type = 'text';
+    input.spellcheck = false;
+    input.dataset.place = '1';
+    input.value = placeBefore ? placeBefore.value : '';
+    input.placeholder = mt.where.syntax;
+    row.appendChild(input);
+    row.appendChild(el('span', 'muted small', 'required'));
+    box.appendChild(row);
+  }
   for (const name of mt.choices) {
     const setByWindow = mt.window_choices.includes(name) && win[name] !== null;
     const row = el('label', 'choice');
@@ -224,10 +239,13 @@ function render() {
 
 function currentRequest() {
   const choices = {};
-  for (const input of $('choices').querySelectorAll('input')) {
+  for (const input of $('choices').querySelectorAll('input[data-choice]')) {
     if (input.value.trim() !== '') choices[input.dataset.choice] = parseChoice(input.value);
   }
   const request = { model_type: pick.type, body: pick.body, window: pick.window, choices };
+  // The place is sent as typed; ptm reads it
+  const place = $('choices').querySelector('input[data-place]');
+  if (place && place.value.trim() !== '') request.where = place.value.trim();
   if (Object.keys(edits).length) request.edits = Object.assign({}, edits);
   const name = $('job-name').value.trim();
   // A name the server chose for an earlier review is chosen again, for these choices
@@ -441,7 +459,8 @@ function renderAdvanced(r) {
     if (k.doc) key.appendChild(el('span', 'doc', k.doc));
     if (k.read_when) key.appendChild(el('span', 'doc', `Read when: ${k.read_when}`));
     td(row, k.type);
-    td(row, k.has_value ? shown(k.value) + units : 'no value', 'val');
+    const meaning = k.meaning ? ` (${k.meaning})` : '';
+    td(row, k.has_value ? shown(k.value) + units + meaning : 'no value', 'val');
     td(row, k.has_default ? shown(k.default) + units : 'no default', 'val');
     const src = td(row, k.source, 'src');
     if (k.reason) src.appendChild(el('span', 'doc', k.reason));
