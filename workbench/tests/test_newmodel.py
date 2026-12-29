@@ -500,9 +500,16 @@ def forbidden_literals():
     numbers, texts = set(), set()
     numbers.update(_number_forms(presets.MOON_ECLIPSE_YEAR_DAYS))
     numbers.update(_number_forms(presets.FRAMES_PER_SOLAR_DAY))
-    for spin in presets.SPINUP.values():
-        numbers.update(_number_forms(spin["equilibration_orbits"]))
-        texts.add(spin["evidence"][:40])
+    numbers.update(_number_forms(presets.DEFAULT_SPINUP_ACCURACY_K))
+    numbers.update(_number_forms(presets.SPINUP_MARGIN))
+    # The spin-up length each preset writes by default, and the provenance of each ladder.
+    # Not every rung N: a ladder's longer rungs (256, 512) are ordinary numbers elsewhere.
+    for key, row in presets.SPINUP_LADDERS.items():
+        model_type, body = key.split("/", 1)
+        numbers.update(_number_forms(presets.spinup_orbits(model_type, body)[0]))
+        texts.add(row["reference"][:40])
+    for law in presets.ALBEDO_LAW.values():
+        texts.add(law["status"])
     for mt in presets.model_types():
         texts.update({mt.id, mt.title, mt.summary[:40]})
         for body in mt.bodies:
@@ -520,6 +527,7 @@ def forbidden_literals():
                 numbers.update(_number_forms(w.timesteps))
                 if w.offered and w.duration_days is not None:
                     setup = presets.build(mt.id, body=body, window=w.kind)
+                    texts.add(setup.header[:40])
                     for key, value, source, reason in setup.changed:
                         numbers.update(_number_forms(value))
                         texts.add(reason[:40])
@@ -669,6 +677,66 @@ def test_preset_issues_refusals_and_engine(tmp):
         assert jobs.Job(run_dir).record["cwd"] == str(cwd)
     finally:
         stop_server(server)
+
+
+def test_spinup_criterion_reason_and_warnings(tmp):
+    """The spin-up criterion is a choice like any other; its length, reason and warnings are ptm's."""
+    choice = "spinup_accuracy_K"
+    server, root, exe = start(tmp)
+    try:
+        status, got = call(server, "/api/presets")
+        mt_json = next(m for m in got["model_types"] if m["id"] == MT.id)
+        assert choice in mt_json["choices"] and choice not in mt_json["window_choices"]
+        entry = next(b for b in mt_json["bodies"] if b["name"] == BODY)
+        assert entry["defaults"][choice] == MT.defaults(BODY)[choice]
+
+        # Each criterion at a rung's boundary gives that rung's length; the page sends the number
+        # and shows the preset's reason and header for it
+        ladder = presets.SPINUP_LADDERS[f"{MT.id}/{BODY}"]
+        lengths = set()
+        for rung in ladder["ladder"]:
+            accuracy = presets.SPINUP_MARGIN * rung["worst_max_K"]
+            if accuracy <= 0:
+                continue
+            status, got = call(server, "/api/setup/build", "POST",
+                               body=request(threads=1, **{choice: accuracy}))
+            assert status == 200, got
+            setup = presets.build(MT.id, body=BODY, window=WINDOW,
+                                  choices={"resolution": LEVEL, "threads": 1, choice: accuracy})
+            assert got["setup"]["choices"][choice] == accuracy
+            assert got["yaml"] == setup.dumps() and got["header"] == setup.header
+            key, value, source, reason = next(c for c in setup.changed
+                                              if c[0] == "thermal.equilibration_orbits")
+            row = next(c for c in got["changed"] if c["key"] == key)
+            assert (row["value"], row["source"], row["reason"]) == (value, source, reason)
+            assert f"{accuracy:g} K requested" in reason
+            lengths.add(value)
+        assert len(lengths) > 1, "the criterion changes the length"
+        # A criterion no measured length meets: refused with the preset's message
+        too_tight = presets.SPINUP_MARGIN * ladder["ladder"][-1]["worst_max_K"] / 4 or 1e-12
+        status, got = call(server, "/api/setup/build", "POST",
+                           body=request(threads=1, **{choice: too_tight}))
+        try:
+            presets.build(MT.id, body=BODY, window=WINDOW,
+                          choices={"resolution": LEVEL, "threads": 1, choice: too_tight})
+            raise AssertionError("the preset accepts a criterion below its ladder")
+        except presets.PresetError as exc:
+            assert status == 422 and got["error"] == str(exc), got
+
+        # A level above the ladder's: the preset's warnings reach the review, and do not block Run
+        above = ladder["resolution"] + 1
+        status, got = call(server, "/api/setup/build", "POST",
+                           body=dict(request(threads=1), choices={"resolution": above}))
+        setup = presets.build(MT.id, body=BODY, window=WINDOW, choices={"resolution": above})
+        warnings = [i for i in setup.issues if i.severity == "warning"]
+        assert warnings and got["issues"] == [dataclasses.asdict(i) for i in setup.issues]
+        assert got["run"]["possible"], got["run"]
+    finally:
+        stop_server(server)
+    # The page shows the preset's summary of the review
+    script = (STATIC_DIR / "js" / "newmodel.js").read_text()
+    assert "$('summary').textContent = r.header" in script
+    assert 'id="summary"' in (STATIC_DIR / "newmodel.html").read_text()
 
 
 def test_input_relative_to_the_config_is_not_claimed_checked(tmp):

@@ -40,10 +40,18 @@ function showAlert(error) {
   box.hidden = !error;
 }
 
-// A choice name as a label: words, first letter capital.
+// The unit of a choice whose name ends in one (ptm.presets writes a unit as a last part that
+// starts with a capital, e.g. a criterion in K), or '' if the name carries none.
+function unitOf(name) {
+  const last = name.split('_').pop();
+  return name.includes('_') && /^[A-Z]/.test(last) ? last : '';
+}
+
+// A choice name as a label: words, first letter capital, the unit in parentheses.
 function label(name) {
-  const words = name.replace(/_/g, ' ');
-  return words.charAt(0).toUpperCase() + words.slice(1);
+  const unit = unitOf(name);
+  const words = (unit ? name.slice(0, -unit.length - 1) : name).replace(/_/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1) + (unit ? ` (${unit})` : '');
 }
 
 // A value as the YAML writer would show it, for the tables.
@@ -182,10 +190,11 @@ function renderChoices() {
       input.dataset.choice = name;
       input.value = before[name] || '';
       const preset = entry.defaults[name];
+      const unit = unitOf(name) ? ` ${unitOf(name)}` : '';
       input.placeholder = preset === undefined ? 'preset decides' : shown(preset);
       row.appendChild(input);
       row.appendChild(el('span', 'muted small',
-        preset === undefined ? '' : `blank: ${shown(preset)} (preset default)`));
+        preset === undefined ? '' : `blank: ${shown(preset)}${unit} (preset default)`));
     }
     box.appendChild(row);
   }
@@ -237,6 +246,8 @@ function renderReview(r) {
   const errors = r.issues.filter(i => i.severity === 'error').length;
   $('review-facts').textContent = `${s.body}, ${s.model_type}, ${s.window} window. `
     + `${r.issues.length} issue(s), ${errors} error(s). Config SHA-256 ${r.sha256}.`;
+  // The preset's own summary: the spin-up criterion and length, what it covers, the albedo law
+  $('summary').textContent = r.header;
 
   const ib = $('issues-body');
   ib.replaceChildren();
@@ -257,8 +268,9 @@ function renderReview(r) {
     row.dataset.key = c.key;
     const key = td(row, c.key, 'key');
     if (c.doc) key.appendChild(el('span', 'doc', c.doc));
-    td(row, shown(c.value) + (c.units ? ` ${c.units}` : ''), 'val');
-    td(row, c.has_default ? shown(c.default) : 'no default', 'val');
+    const units = c.units ? ` ${c.units}` : '';
+    td(row, shown(c.value) + units, 'val');
+    td(row, c.has_default ? shown(c.default) + units : 'no default', 'val');
     td(row, c.source);
     td(row, c.reason);
     cb.appendChild(row);
