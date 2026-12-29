@@ -873,7 +873,10 @@ def test_advanced_edit_reaches_yaml_changed_script_and_job(tmp):
     """An edit of a plain key is in the YAML, the changed keys, the script, and the job."""
     out_key, out_text = _editable_output_key("bool")
     str_key, str_text = _editable_output_key("str")
-    edits = {out_key: out_text, str_key: str_text}
+    list_key = next(k for k, spec in config.schema().items() if k.startswith("output.")
+                    and spec.type == "list[float]")
+    # Text read as YAML by ptm: a flow list, and a quoted string whose quotes are not its value
+    edits = {out_key: out_text, str_key: f'"{str_text}"', list_key: "[0.1, '0.3']"}
     server, root, exe = start(tmp)
     try:
         body = dict(request("edited", threads=1), edits=edits)
@@ -883,6 +886,7 @@ def test_advanced_edit_reaches_yaml_changed_script_and_job(tmp):
                               choices={"resolution": LEVEL, "threads": 1}).with_edits(
                                   edits, text=True)
         assert set(setup.edits) == set(edits)
+        assert setup.edits[str_key] == str_text and setup.edits[list_key] == [0.1, 0.3]
         assert got["yaml"] == setup.dumps()
         assert got["sha256"] == hashlib.sha256(got["yaml"].encode()).hexdigest()
         assert got["setup"]["edits"] == [{"key": k, "value": v} for k, v in setup.edits.items()]

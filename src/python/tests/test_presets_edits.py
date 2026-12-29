@@ -167,6 +167,17 @@ def test_refused_keys():
     for key in presets._FORM_KEYS:
         refused(setup, {key: a_value_other_than_default(key)}, "chosen in the setup form")
     refused(setup, {"output.directory": "elsewhere"}, "set by the job")
+    # Any key a setup writes from a choice is the form's (a model type with other choices)
+    free = next(s.key for s in setup.key_states() if s.editable and SPECS[s.key].type == "int"
+                and s.key not in config._LONG_LONG_KEYS)
+    section, leaf = free.split(".", 1)
+    cfg = {name: dict(v) for name, v in setup.config.items()}
+    cfg.setdefault(section, {})[leaf] = 3
+    changed = sorted(list(setup.changed) + [(free, 3, "user", "Chosen.")],
+                     key=lambda row: list(SPECS).index(row[0]))
+    chosen = dataclasses.replace(setup, config=cfg, changed=changed)
+    assert not next(s for s in chosen.key_states() if s.key == free).editable
+    refused(chosen, {free: 4}, "chosen in the setup form: a choice of this setup")
     # Unknown keys, sections and non-text keys
     refused(setup, {"output.no_such_key": 1}, "not a config key")
     refused(setup, {"engine_env": {"PTM_X": "1"}}, "not a config key")
@@ -258,6 +269,11 @@ def test_raise_only_keys():
         assert next(s for s in planted.key_states() if s.key == plain).minimum == 40
         refused(planted, {plain: 39}, "never lowered")
         assert planted.with_edits({plain: 41}).edits == {plain: 41}
+        # Not written by the setup: no floor, and it may be set below its engine default
+        state = next(s for s in setup.key_states() if s.key == plain)
+        assert state.editable and state.minimum is None, state
+        low = SPECS[plain].default - 3
+        assert setup.with_edits({plain: low}).edits == {plain: low}
     finally:
         presets.RAISE_ONLY_KEYS = saved_keys
 
@@ -278,6 +294,8 @@ def test_key_states():
             assert s.locked == config.VF_NOT_OFFERED
         if presets._is_spinup_key(s.key):
             assert s.locked.startswith("set from the accuracy criterion"), s
+            # A spin-up key the preset leaves at its default says the ladder holds it there
+            assert ("engine default" in s.locked) == (s.key not in rows), s
         # The rule shown is the rule applied
         value = a_value_other_than_default(s.key)
         if presets._same(value, s.value):

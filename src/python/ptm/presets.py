@@ -428,6 +428,7 @@ ADVANCED_SOURCE = "user (advanced)"
 
 # Keys the setup form chooses, which an Advanced edit may not set: the form is the one
 # place for each, and the spin-up length and its checks depend on the body, level and window.
+# Any other key a setup writes from a choice (source "user") is locked the same way.
 _FORM_KEYS = {
     "simulation.body": "the body",
     "simulation.start_time": "choice start_time",
@@ -613,6 +614,8 @@ class Setup:
         """
         if key in _FORM_KEYS:
             return _FORM_LOCK.format(what=_FORM_KEYS[key]), None
+        if any(k == key and source == "user" for k, _, source, _ in self.changed):
+            return _FORM_LOCK.format(what="a choice of this setup"), None
         if key == "output.directory":
             return _JOB_LOCK, None
         if _is_spinup_key(key):
@@ -632,7 +635,8 @@ class Setup:
         """Every engine key with its value here, where it comes from, and whether an edit may set it.
 
         A key may not be edited when the setup form chooses it (body, start,
-        window, level, threads), when the job sets it (the output folder),
+        window, level, threads, and any key the setup wrote from a choice),
+        when the job sets it (the output folder),
         when it sets the spin-up (the length follows from the accuracy
         criterion, the one spin-up control), and when it is a view-factor
         method key (:data:`ptm.config.VF_METHOD_KEYS`; setup offers standard
