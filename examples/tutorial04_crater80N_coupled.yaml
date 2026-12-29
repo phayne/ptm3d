@@ -3,8 +3,9 @@
 # warms the shadowed crater floor (docs/tutorials/02_crater_radiosity.md).
 # Run from the repo root after `python3 scripts/fetch_kernels.py`.
 #
-# The first run builds an H-matrix view-factor set for the 12,800-face mesh
-# and SAVES it to radiation.view_factor_file; later runs reload it.
+# The first run computes the view factors of the 12,800-face mesh with the
+# standard sparse method (the default) and SAVES them to
+# radiation.view_factor_file; later runs reload them.
 
 # The validated fine-mesh illumination settings (opt-in, default OFF). They
 # are used together, never PTM_ILLUM_RISE_EPS on its own; on this 29 m-facet
@@ -43,14 +44,15 @@ thermophysical:
 radiation:
   enabled: true
   use_gpu: false
-  use_hmatrix: true
-  use_aca: true
-  aca_tolerance: 0.001
-  hmatrix_threads: 0
+  # More than the number of faces, so no face's partners are cut. With the
+  # default of 500, about 70% of the faces of this crater reach the limit and
+  # the shadowed floor comes out about 17 K too cold on average
+  # (docs/radiation-exchange.md, "Limit on partners per face").
+  max_neighbors: 100000
   # NOTE: view_factor_file resolves relative to THIS CONFIG's directory
   # (unlike output.directory, which is cwd-relative) — ../output/ puts the
-  # ~35 MB .vf in the repo-root output/ alongside the run outputs.
-  view_factor_file: ../output/tutorial04_crater80N.vf   # built on first run, reused after
+  # ~70 MB .vf in the repo-root output/ alongside the run outputs.
+  view_factor_file: ../output/tutorial04_crater80N_sparse.vf   # built on first run, reused after
   max_coupling_iterations: 5
   coupling_temp_threshold: 2.0
   coupling_flux_threshold: 0.1
