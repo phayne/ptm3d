@@ -70,7 +70,7 @@ START_TIMEOUT_S = 30.0
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,99}")
 _SHA256 = re.compile("[0-9a-f]{%d}" % (2 * hashlib.sha256().digest_size))
-_REQUEST_KEYS = ("model_type", "body", "window", "choices", "name", "sha256")
+_REQUEST_KEYS = ("model_type", "body", "window", "choices", "edits", "name", "sha256")
 
 
 class SetupError(Exception):
@@ -231,8 +231,8 @@ class NewModel:
 
     # --- review --------------------------------------------------------------------------
 
-    def _parse(self, body: Any,
-               submit: bool) -> Tuple[str, str, str, Dict[str, Any], Optional[str]]:
+    def _parse(self, body: Any, submit: bool
+               ) -> Tuple[str, str, str, Dict[str, Any], Dict[str, str], Optional[str]]:
         if not isinstance(body, dict):
             raise SetupError(400, "a setup request is a JSON object")
         unknown = sorted(set(body) - set(_REQUEST_KEYS))
@@ -251,13 +251,20 @@ class NewModel:
             if isinstance(value, bool) or not isinstance(value, (int, float, str)):
                 raise SetupError(400, f"choice {key} must be a number or text, not "
                                       f"{type(value).__name__}")
+        edits = body.get("edits", {})
+        if not isinstance(edits, dict):
+            raise SetupError(400, "edits must be a JSON object of key to text")
+        for key, text in edits.items():
+            if not isinstance(text, str):
+                raise SetupError(400, f"the edit of {key} must be the text typed for it, not "
+                                      f"{type(text).__name__}")
         name = body.get("name")
         if name is not None and (not isinstance(name, str) or not _NAME.fullmatch(name)):
             raise SetupError(400, "the job name is 1 to 100 letters, digits, '_', '-' or '.', "
                                   "starting with a letter or digit")
         if submit and name is None:
             raise SetupError(400, "a run needs the job name shown in the review")
-        return body["model_type"], body["body"], body["window"], dict(choices), name
+        return body["model_type"], body["body"], body["window"], dict(choices), dict(edits), name
 
     def _free_name(self, setup: presets.Setup) -> str:
         """First job name not taken under the root, from the body and window."""
@@ -268,10 +275,12 @@ class NewModel:
             name = f"{stem}_{k}"
         return name
 
-    def _setup(self, model_type: str, body: str, window: str,
-               choices: Dict[str, Any]) -> presets.Setup:
+    def _setup(self, model_type: str, body: str, window: str, choices: Dict[str, Any],
+               edits: Dict[str, str]) -> presets.Setup:
+        """The preset's setup, with the Advanced edits (text as typed) applied by ``ptm``."""
         try:
-            return presets.build(model_type, body=body, window=window, choices=choices)
+            setup = presets.build(model_type, body=body, window=window, choices=choices)
+            return setup.with_edits(edits, text=True) if edits else setup
         except presets.PresetError as exc:
             raise SetupError(422, str(exc)) from None
 
@@ -307,17 +316,21 @@ class NewModel:
         ----------
         body : dict
             ``model_type``, ``body``, ``window``, ``choices`` (as
-            :func:`ptm.presets.build` takes them), and optionally ``name``
-            (the job's folder under the root; default the first free
+            :func:`ptm.presets.build` takes them), optionally ``edits``
+            (``{key: text}``, the Advanced editor's edits, each the YAML
+            text typed for the key, applied by
+            :meth:`ptm.presets.Setup.with_edits`) and ``name`` (the job's
+            folder under the root; default the first free
             ``<body>_<window>``).
 
         Returns
         -------
         dict
             ``yaml`` (the config text, as it will be written) and its
-            ``sha256``; ``changed`` (every key the preset wrote, with value,
-            source, reason and the schema's default, doc and units);
-            ``issues``; ``plan`` (:meth:`ptm.jobs.Plan.as_dict`); ``estimate``
+            ``sha256``; ``changed`` (every key the preset wrote or an edit
+            set, with value, source, reason and the schema's default, doc
+            and units); ``issues``; ``keys`` (every engine key, see
+            :meth:`key_states`); ``plan`` (:meth:`ptm.jobs.Plan.as_dict`); ``estimate``
             (:meth:`ptm.sizing.Estimate.as_dict`, wall time unknown);
             ``script`` (Python that writes the same config bytes and prints
             the same plan); ``run`` (whether Run is possible, and what blocks
@@ -326,10 +339,11 @@ class NewModel:
         Raises
         ------
         SetupError
-            For a malformed request (400) or choices the preset refuses (422).
+            For a malformed request (400), or choices or edits ``ptm``
+            refuses (422).
         """
-        model_type, body_name, window, choices, name = self._parse(body, submit=False)
-        setup = self._setup(model_type, body_name, window, choices)
+        model_type, body_name, window, choices, edits, name = self._parse(body, submit=False)
+        setup = self._setup(model_type, body_name, window, choices, edits)
         name = name or self._free_name(setup)
         folder = self.root / name
         config_path, run_dir = folder / CONFIG_NAME, folder / RUN_FOLDER
@@ -356,15 +370,46 @@ class NewModel:
             blocked.append(self.run_state()["note"])
         return _plain({
             "setup": {"model_type": setup.model_type, "body": setup.body, "where": setup.where,
-                      "window": setup.window, "choices": setup.choices},
+                      "window": setup.window, "choices": setup.choices,
+                      "edits": [{"key": k, "value": v} for k, v in setup.edits.items()]},
             "name": name, "config_file": f"{name}/{CONFIG_NAME}",
             "run_folder": f"{name}/{RUN_FOLDER}",
             "yaml": text, "sha256": _sha256(text), "header": setup.header,
-            "changed": changed, "issues": issues,
+            "changed": changed, "issues": issues, "keys": self.key_states(setup),
             "plan": planned.as_dict(), "estimate": estimate, "wall": WALL_TEXT,
             "script": self.script(setup, config_path, run_dir),
             "run": {"possible": not blocked, "blocked_by": blocked},
         })
+
+    @staticmethod
+    def key_states(setup: presets.Setup) -> list:
+        """Every engine key for the Advanced editor: schema entry and :meth:`ptm.presets.Setup.key_states`.
+
+        Each entry has the schema's ``key``, ``section``, ``type``,
+        ``has_default``, ``default``, ``doc``, ``units`` and ``read_when``;
+        the setup's ``value`` (``has_value`` False where the key has no
+        value), ``written`` (the config writes it), ``source``, ``reason``,
+        ``edited`` (by an Advanced edit), ``preset_value``; and whether an edit
+        may set it: ``editable``, ``locked`` (why not) and ``minimum``.
+        """
+        specs = ptm_config.schema()
+        written = {key for key, *_ in setup.changed}
+        out = []
+        for state in setup.key_states():
+            spec = specs[state.key]
+            has_value = state.value is not ptm_config.NO_DEFAULT
+            out.append({
+                "key": spec.key, "section": spec.section, "type": spec.type,
+                "has_default": spec.has_default,
+                "default": spec.default if spec.has_default else None,
+                "doc": spec.doc, "units": spec.units, "read_when": spec.read_when,
+                "has_value": has_value, "value": state.value if has_value else None,
+                "written": state.key in written, "source": state.source, "reason": state.reason,
+                "edited": state.source == presets.ADVANCED_SOURCE,
+                "preset_value": (None if state.preset_value is ptm_config.NO_DEFAULT
+                                 else state.preset_value),
+                "editable": state.editable, "locked": state.locked, "minimum": state.minimum})
+        return out
 
     def script(self, setup: presets.Setup, config_path: Path, run_dir: Path) -> str:
         """Python that writes the config bytes of a setup and prints its plan.
@@ -409,7 +454,7 @@ class NewModel:
     def submit(self, body: Any) -> Dict[str, Any]:
         """Write the reviewed config and launch it as a detached job.
 
-        The config is built again from the same choices; it is written and
+        The config is built again from the same choices and edits; it is written and
         launched only if its SHA-256 equals the one the page reviewed and no
         issue is an error. The call returns once the job's supervisor has
         started (:func:`ptm.jobs.submit`); it does not wait for the run.
@@ -431,18 +476,18 @@ class NewModel:
         ------
         SetupError
             403 without ``allow_run``; 400 for a malformed request; 422 for
-            choices the preset refuses; 409 when the config differs from the
+            choices or edits ``ptm`` refuses; 409 when the config differs from the
             one reviewed, an issue is an error, the folder holds other files,
             or :func:`ptm.jobs.submit` refuses the job.
         """
         if not self.allow_run:
             raise SetupError(403, self.run_state()["note"])
-        model_type, body_name, window, choices, name = self._parse(body, submit=True)
+        model_type, body_name, window, choices, edits, name = self._parse(body, submit=True)
         seen = body.get("sha256")
         if not isinstance(seen, str) or not _SHA256.fullmatch(seen):
             raise SetupError(400, "a run needs sha256, the SHA-256 of the config the page "
                                   "showed")
-        setup = self._setup(model_type, body_name, window, choices)
+        setup = self._setup(model_type, body_name, window, choices, edits)
         text = setup.dumps()
         if _sha256(text) != seen:
             raise SetupError(409, "The config built now differs from the one shown (SHA-256 "

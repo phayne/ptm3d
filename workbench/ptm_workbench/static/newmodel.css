@@ -32,3 +32,14 @@ button:disabled { color: var(--muted); cursor: default; border-color: var(--line
 .why { color: var(--muted); font-size: 12.5px; }
 #job-run { margin-left: 12px; }
 .changed td.val { white-space: nowrap; word-break: normal; }
+.advanced { margin: 14px 0; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+.advanced > summary { font-family: var(--serif); font-size: 15px; cursor: pointer; }
+.adv-bar { display: flex; gap: 14px; align-items: baseline; margin: 6px 0; }
+.adv-bar input[type=search] { width: 28em; }
+.table.adv td.val { white-space: nowrap; word-break: normal; }
+.table.adv td input { width: 12em; font: 12px ui-monospace, Menlo, monospace; }
+.table.adv td .lock { display: block; color: var(--muted); font-size: 11.5px; max-width: 26em; }
+.table.adv tr.edited td { background: var(--alert-bg); }
+.table.adv tr.edited td.src { font-weight: 600; }
+.table.adv tr.pending td input { outline: 2px solid var(--warn); }
+.adv-actions .warn { color: var(--warn); }

@@ -14,8 +14,9 @@ token in ``X-PTM-Token`` on every ``/api/`` request, foreign ``Host`` and
     GET  /new                            the New-model page
     GET  /api/schema                     every engine config key (ptm.config.schema)
     GET  /api/presets                    model types, bodies, windows and defaults (ptm.presets)
-    POST /api/setup/build                choices -> the review: config text, changed keys, issues,
-                                         plan, estimate, script (ptm_workbench.newmodel)
+    POST /api/setup/build                choices and Advanced edits -> the review: config text,
+                                         changed keys, every key's state, issues, plan, estimate,
+                                         script (ptm_workbench.newmodel)
     POST /api/setup/submit               write the reviewed config and launch it as a job; only
                                          with --allow-run, and only for the SHA-256 reviewed
 

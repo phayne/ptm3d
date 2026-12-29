@@ -31,7 +31,15 @@ What is checked:
    folder is shown as not checked rather than with the temporary copy's
    answer; a launch that does not start is an error, not a silence;
 8. guard: the page and its server code hold no engine config key, no
-   preset value or reason, and no preset name: they all come from ``ptm``.
+   preset value or reason, no preset name, and no edit rule or its text:
+   they all come from ``ptm``;
+9. the Advanced editor: every engine key with its state is
+   :meth:`ptm.presets.Setup.key_states`; an edit (the text typed) is applied
+   by :meth:`ptm.presets.Setup.with_edits` and appears in the YAML, the
+   changed keys, the script and the launched job's config and record; the
+   SHA-256 check of a run covers the edits; refused edits (view-factor,
+   spin-up, form and unknown keys, a raise-only key lowered, unreadable
+   text) are refused by the server whatever the page sends.
 
 Run directly (no pytest needed)::
 
@@ -562,6 +570,10 @@ def forbidden_literals():
         texts.add(row["reference"][:40])
     for law in presets.ALBEDO_LAW.values():
         texts.add(law["status"])
+    # The edit rules of the Advanced editor and their texts are ptm's
+    texts.update({config.VF_NOT_OFFERED, presets.ADVANCED_SOURCE,
+                  presets._FORM_LOCK.split("{")[0], presets._JOB_LOCK[:40],      # noqa: SLF001
+                  presets._SPINUP_LOCK[:40]})                                    # noqa: SLF001
     for mt in presets.model_types():
         texts.update({mt.id, mt.title, mt.summary[:40]})
         for body in mt.bodies:
@@ -815,6 +827,200 @@ def test_input_relative_to_the_config_is_not_claimed_checked(tmp):
     finally:
         newmodel.presets.build = real_build
         stop_server(server)
+
+
+# --- Advanced editor ----------------------------------------------------------------
+
+def _editable_output_key(kind="str"):
+    """An output key of the given type that an edit may set, with a value other than its default."""
+    setup = presets.build(MT.id, body=BODY, window=WINDOW, choices={"resolution": LEVEL})
+    for state in setup.key_states():
+        spec = config.schema()[state.key]
+        if state.editable and state.key.startswith("output.") and spec.type == kind \
+                and spec.has_default and (kind != "str" or spec.default):
+            return state.key, ("not_" + spec.default if kind == "str"
+                               else str(not spec.default).lower())
+    raise AssertionError(f"no editable output key of type {kind}")
+
+
+def test_advanced_keys_are_ptm(tmp):
+    server, root, exe = start(tmp)
+    try:
+        status, got = call(server, "/api/setup/build", "POST", body=request(threads=1))
+        assert status == 200, got
+        setup = presets.build(MT.id, body=BODY, window=WINDOW,
+                              choices={"resolution": LEVEL, "threads": 1})
+        assert got["keys"] == json.loads(json.dumps(newmodel.NewModel.key_states(setup)))
+        specs = config.schema()
+        assert [k["key"] for k in got["keys"]] == list(specs)
+        for k, state in zip(got["keys"], setup.key_states()):
+            assert (k["editable"], k["locked"], k["minimum"]) == \
+                (state.editable, state.locked, state.minimum)
+            assert k["source"] == state.source and k["reason"] == state.reason
+            assert k["written"] == (k["key"] in setup.config.get(k["section"], {})
+                                    or any(c[0] == k["key"] for c in setup.changed))
+            if state.value is config.NO_DEFAULT:
+                assert k["has_value"] is False and k["value"] is None
+        locked = {k["locked"] for k in got["keys"] if not k["editable"]}
+        assert config.VF_NOT_OFFERED in locked
+        assert any(t.startswith("set from the accuracy criterion") for t in locked)
+        assert got["setup"]["edits"] == []
+    finally:
+        stop_server(server)
+
+
+def test_advanced_edit_reaches_yaml_changed_script_and_job(tmp):
+    """An edit of a plain key is in the YAML, the changed keys, the script, and the job."""
+    out_key, out_text = _editable_output_key("bool")
+    str_key, str_text = _editable_output_key("str")
+    edits = {out_key: out_text, str_key: str_text}
+    server, root, exe = start(tmp)
+    try:
+        body = dict(request("edited", threads=1), edits=edits)
+        status, got = call(server, "/api/setup/build", "POST", body=body)
+        assert status == 200, got
+        setup = presets.build(MT.id, body=BODY, window=WINDOW,
+                              choices={"resolution": LEVEL, "threads": 1}).with_edits(
+                                  edits, text=True)
+        assert set(setup.edits) == set(edits)
+        assert got["yaml"] == setup.dumps()
+        assert got["sha256"] == hashlib.sha256(got["yaml"].encode()).hexdigest()
+        assert got["setup"]["edits"] == [{"key": k, "value": v} for k, v in setup.edits.items()]
+        for key in edits:
+            row = next(c for c in got["changed"] if c["key"] == key)
+            assert row["source"] == presets.ADVANCED_SOURCE, row
+            state = next(k for k in got["keys"] if k["key"] == key)
+            assert state["edited"] and state["value"] == setup.edits[key]
+            section, leaf = key.split(".", 1)
+            assert f"{leaf}: {config._scalar(setup.edits[key])}" in got["yaml"]     # noqa: SLF001
+            assert f"#   {key}: " in got["yaml"], "the header records the edit"
+        assert "with_edits(" in got["script"]
+        assert got["run"]["possible"], got["run"]
+        # The same choices without the edits are another config
+        status, plain = call(server, "/api/setup/build", "POST", body=request("edited", threads=1))
+        assert plain["sha256"] != got["sha256"]
+
+        # The script writes the same bytes in a fresh interpreter
+        script = tmp / "edited_script.py"
+        script.write_text(got["script"])
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp),
+               "PYTHONPATH": str(REPO_ROOT / "src" / "python")}
+        proc = subprocess.run([sys.executable, "-B", str(script)], cwd=str(tmp), env=env,
+                              capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, proc.stderr
+        written = root / "edited" / newmodel.CONFIG_NAME
+        assert written.read_bytes() == got["yaml"].encode("utf-8")
+        argv = got["plan"]["record"]["argv"]
+        assert proc.stdout.strip().splitlines()[-1].endswith(" ".join(shlex.quote(a) for a in argv))
+        written.unlink()
+        written.parent.rmdir()
+
+        # The run's SHA-256 check covers the edits: the reviewed SHA without them, or other
+        # edits under it, is refused and writes nothing
+        before = tree(root)
+        status, out = call(server, "/api/setup/submit", "POST",
+                           body=dict(request("edited", threads=1), sha256=got["sha256"]))
+        assert status == 409 and "SHA-256 mismatch" in out["error"], out
+        status, out = call(server, "/api/setup/submit", "POST",
+                           body=dict(body, edits={out_key: out_text}, sha256=got["sha256"]))
+        assert status == 409 and "SHA-256 mismatch" in out["error"], out
+        assert tree(root) == before
+        # The reviewed edits run, and the job's config and record carry them
+        status, launched = call(server, "/api/setup/submit", "POST",
+                                body=dict(body, sha256=got["sha256"]))
+        assert status == 202, launched
+        assert written.read_bytes() == got["yaml"].encode("utf-8")
+        run_dir = root / "edited" / newmodel.RUN_FOLDER
+        state = wait_state(run_dir, ("DONE", "FAILED", "LOST"))
+        assert state.state == "DONE", (state.state, state.reason)
+        record = jobs.Job(run_dir).record
+        assert record["config"]["sha256"] == got["sha256"]
+        assert record["config"]["path"] == str(written)
+        assert record["argv"] == argv
+    finally:
+        stop_server(server)
+
+
+def test_advanced_refusals_server_side(tmp):
+    """Edits ptm refuses are refused by the server whatever the page sends; nothing is written."""
+    setup = presets.build(MT.id, body=BODY, window=WINDOW, choices={"resolution": LEVEL})
+    states = {s.key: s for s in setup.key_states()}
+    vf_key = next(k for k in config.VF_METHOD_KEYS if not states[k].editable)
+    spin_key = next(k for k in states if presets._is_spinup_key(k))              # noqa: SLF001
+    form_key = next(k for k in presets._FORM_KEYS)                                 # noqa: SLF001
+    int_key = next(k for k, s in states.items() if s.editable
+                   and config.schema()[k].type == "int" and k not in config._LONG_LONG_KEYS)
+    server, root, exe = start(tmp)
+    try:
+        status, got = call(server, "/api/setup/build", "POST", body=request("r", threads=1))
+        good_sha = got["sha256"]
+        before = tree(root)
+        cases = [
+            ({vf_key: "true"}, 422, config.VF_NOT_OFFERED),
+            ({spin_key: "64"}, 422, "set from the accuracy criterion"),
+            ({form_key: "x"}, 422, "chosen in the setup form"),
+            ({"output.directory": "x"}, 422, "set by the job"),
+            ({"output.no_such_key": "1"}, 422, "not a config key"),
+            ({int_key: "abc"}, 422, "cannot read"),
+            ({int_key: "010"}, 422, "octal"),
+            ({int_key: 5}, 400, "text typed"),
+        ]
+        for edits, code, text in cases:
+            for path in ("/api/setup/build", "/api/setup/submit"):
+                body = dict(request("r", threads=1), edits=edits, sha256=good_sha)
+                if path.endswith("build"):
+                    del body["sha256"]
+                status, out = call(server, path, "POST", body=body)
+                assert status == code and text in out["error"], (path, edits, status, out)
+        status, out = call(server, "/api/setup/build", "POST",
+                           body=dict(request("r"), edits=["x"]))
+        assert status == 400 and "edits" in out["error"], out
+        assert tree(root) == before
+
+        # A raise-only key lowered below what the preset wrote (as a terrain setup writes it)
+        key = "radiation.max_neighbors"
+        real_build, saved = presets.build, config.VF_KEYS_ALLOWED_ABOVE_DEFAULT
+        floor = config.schema()[key].default * 4
+
+        def build_writing_cap(*args, **kwargs):
+            built = real_build(*args, **kwargs)
+            cfg = json.loads(json.dumps(built.config))
+            cfg.setdefault("radiation", {})["max_neighbors"] = floor
+            order = list(config.schema())
+            changed = sorted(list(built.changed) + [(key, floor, "preset", "cap reason")],
+                             key=lambda row: order.index(row[0]))
+            return dataclasses.replace(built, config=cfg, changed=changed)
+        newmodel.presets.build = build_writing_cap
+        config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = (key,)
+        try:
+            status, out = call(server, "/api/setup/build", "POST",
+                               body=dict(request("r"), edits={key: str(floor - 1)}))
+            assert status == 422 and "never lowered" in out["error"] and "cap reason" in out["error"], out
+            status, ok = call(server, "/api/setup/build", "POST",
+                              body=dict(request("r"), edits={key: str(floor + 1)}))
+            assert status == 200, ok
+            row = next(k for k in ok["keys"] if k["key"] == key)
+            assert row["minimum"] == floor and row["edited"], row
+        finally:
+            newmodel.presets.build = real_build
+            config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = saved
+        assert tree(root) == before
+    finally:
+        stop_server(server)
+
+
+def test_advanced_page_wiring(tmp):
+    """The page sends the edits as typed and keeps no rule of its own."""
+    script = (STATIC_DIR / "js" / "newmodel.js").read_text()
+    html = (STATIC_DIR / "newmodel.html").read_text()
+    for ident in ("adv-body", "adv-search", "adv-apply", "adv-clear", "adv-written", "advanced"):
+        assert f'id="{ident}"' in html, ident
+    assert "request.edits = Object.assign({}, edits)" in script
+    # The edit text is sent as typed: no number parsing of an edit in the page
+    body = script[script.index("function renderAdvanced"):script.index("async function copyScript")]
+    assert "parseChoice" not in body and "parseFloat" not in body and "parseInt" not in body
+    for field in ("editable", "locked", "minimum"):
+        assert f"k.{field}" in body, field
 
 
 def main() -> int:

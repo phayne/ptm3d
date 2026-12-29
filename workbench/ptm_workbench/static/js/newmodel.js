@@ -1,4 +1,5 @@
-// New-model page: body -> model type -> window -> key choices -> review -> run detached.
+// New-model page: body -> model type -> window -> key choices -> review (with the Advanced
+// editor of every engine key) -> run detached.
 // Every body, model type, window, choice, default, value and reason shown here comes from the
 // server (ptm.presets, ptm.config, ptm.jobs.plan, ptm.estimate); this file holds none of them.
 // Data from the server is only ever set as text, never parsed as HTML.
@@ -18,6 +19,7 @@ let job = null;                  // the job launched from this page
 let pollTimer = null;
 let unlisted = 0;                // polls in a row that did not find the job
 let suggested = null;            // the job name the server chose, never sent back on a new review
+let edits = {};                  // Advanced edits: key -> the text typed for it (read by ptm, not here)
 
 // --- small helpers ------------------------------------------------------------
 
@@ -211,6 +213,8 @@ function renderChoices() {
 }
 
 function render() {
+  // A new body, model type or window starts without edits: they were made for another setup
+  edits = {};
   clearReview();
   renderBodies();
   renderTypes();
@@ -224,6 +228,7 @@ function currentRequest() {
     if (input.value.trim() !== '') choices[input.dataset.choice] = parseChoice(input.value);
   }
   const request = { model_type: pick.type, body: pick.body, window: pick.window, choices };
+  if (Object.keys(edits).length) request.edits = Object.assign({}, edits);
   const name = $('job-name').value.trim();
   // A name the server chose for an earlier review is chosen again, for these choices
   if (name && name !== suggested) request.name = name;
@@ -243,12 +248,36 @@ async function doReview(event) {
     showAlert(error);
     return;
   }
+  reviewed(request);
+}
+
+// Show the answer to a review request.
+function reviewed(request) {
   reviewedRequest = Object.assign({}, request, { name: review.name });
   if (request.name === undefined) {
     $('job-name').value = review.name;
     suggested = review.name;
   }
   renderReview(review);
+}
+
+// Apply the Advanced edits: review again. A refused edit keeps the review shown (Run stays off)
+// so that it can be corrected; the server's message names the key and why.
+async function applyEdits() {
+  showAlert(null);
+  const request = currentRequest();
+  $('run').disabled = true;
+  try {
+    review = await postJson('/api/setup/build', request);
+  } catch (error) {
+    showAlert(error);
+    $('adv-pending').textContent = 'Not applied: see the message at the top. Run uses the last review only after the edits are applied.';
+    $('adv-pending').className = 'small warn';
+    return;
+  }
+  const open = $('advanced').open;
+  reviewed(request);
+  $('advanced').open = open;
 }
 
 function renderReview(r) {
@@ -285,6 +314,8 @@ function renderReview(r) {
     td(row, c.reason);
     cb.appendChild(row);
   }
+
+  renderAdvanced(r);
 
   $('config-file').textContent = r.config_file;
   $('yaml').textContent = r.yaml;
@@ -358,6 +389,89 @@ function renderReview(r) {
   $('step-review').hidden = false;
   $('step-run').hidden = false;
   $('job').hidden = true;
+}
+
+// --- Advanced: every engine key -------------------------------------------------
+
+// The edits typed but not yet applied: differ from those of the last review.
+function pendingEdits() {
+  const applied = (reviewedRequest && reviewedRequest.edits) || {};
+  const keys = new Set(Object.keys(applied).concat(Object.keys(edits)));
+  return [...keys].filter(k => applied[k] !== edits[k]);
+}
+
+function showPending() {
+  const pending = pendingEdits();
+  const note = $('adv-pending');
+  note.className = pending.length ? 'small warn' : 'small muted';
+  note.textContent = pending.length
+    ? `${pending.length} edit(s) not applied: apply them to review the config before Run.`
+    : `${Object.keys(edits).length} edit(s) applied.`;
+  if (review) $('run').disabled = !review.run.possible || pending.length > 0;
+  for (const row of $('adv-body').querySelectorAll('tr')) {
+    row.classList.toggle('pending', pending.includes(row.dataset.key));
+  }
+}
+
+function filterAdvanced() {
+  const words = $('adv-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const written = $('adv-written').checked;
+  let shownRows = 0;
+  for (const row of $('adv-body').querySelectorAll('tr')) {
+    const hay = row.dataset.search;
+    const ok = words.every(w => hay.includes(w)) && (!written || row.dataset.written === '1');
+    row.hidden = !ok;
+    if (ok) shownRows += 1;
+  }
+  const total = $('adv-body').querySelectorAll('tr').length;
+  $('adv-count').textContent = `(${shownRows} of ${total} shown, ${Object.keys(edits).length} edited)`;
+}
+
+function renderAdvanced(r) {
+  const body = $('adv-body');
+  body.replaceChildren();
+  for (const k of r.keys) {
+    const row = el('tr');
+    row.dataset.key = k.key;
+    row.dataset.written = k.written ? '1' : '0';
+    row.dataset.search = [k.key, k.section, k.doc, k.source, k.read_when].join(' ').toLowerCase();
+    if (k.edited) row.classList.add('edited');
+    const units = k.units ? ` ${k.units}` : '';
+    const key = td(row, k.key, 'key');
+    if (k.doc) key.appendChild(el('span', 'doc', k.doc));
+    if (k.read_when) key.appendChild(el('span', 'doc', `Read when: ${k.read_when}`));
+    td(row, k.type);
+    td(row, k.has_value ? shown(k.value) + units : 'no value', 'val');
+    td(row, k.has_default ? shown(k.default) + units : 'no default', 'val');
+    const src = td(row, k.source, 'src');
+    if (k.reason) src.appendChild(el('span', 'doc', k.reason));
+    const cell = td(row, '');
+    if (k.editable) {
+      const input = el('input');
+      input.type = 'text';
+      input.spellcheck = false;
+      input.dataset.key = k.key;
+      input.setAttribute('aria-label', `Edit ${k.key}`);
+      input.value = edits[k.key] !== undefined ? edits[k.key] : '';
+      input.placeholder = k.has_value ? shown(k.value) : '';
+      input.addEventListener('input', () => {
+        if (input.value.trim() === '') delete edits[k.key];
+        else edits[k.key] = input.value;
+        showPending();
+        filterAdvanced();
+      });
+      cell.appendChild(input);
+      if (k.minimum !== null && k.minimum !== undefined) {
+        cell.appendChild(el('span', 'lock', `may be raised, not lowered: at least ${shown(k.minimum)}${units}`));
+      }
+      if (k.edited) cell.appendChild(el('span', 'lock', `before the edit: ${k.preset_value === null ? 'no value' : shown(k.preset_value) + units}`));
+    } else {
+      cell.appendChild(el('span', 'lock', k.locked));
+    }
+    body.appendChild(row);
+  }
+  filterAdvanced();
+  showPending();
 }
 
 async function copyScript() {
@@ -455,6 +569,13 @@ async function init() {
   $('run').addEventListener('click', doRun);
   $('job-name').addEventListener('input', clearReview);
   $('choices').addEventListener('input', clearReview);
+  $('adv-search').addEventListener('input', filterAdvanced);
+  $('adv-written').addEventListener('change', filterAdvanced);
+  $('adv-apply').addEventListener('click', applyEdits);
+  $('adv-clear').addEventListener('click', () => {
+    edits = {};
+    applyEdits();
+  });
   if (!token) {
     showAlert(new Error('No access token. Open the address printed in the terminal when the monitor started; it ends in ?token=...'));
     return;

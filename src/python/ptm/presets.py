@@ -31,8 +31,9 @@ Examples
 
 from __future__ import annotations
 
+import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -40,10 +41,11 @@ from . import body_capabilities, config
 from .body_table import IMPLEMENTED_BODIES
 from .spinup_ladders import LADDERS as SPINUP_LADDERS
 
-__all__ = ["ALBEDO_LAW", "DEFAULT_SPINUP_ACCURACY_K", "FRAMES_PER_SOLAR_DAY", "GLOBAL_BODY",
-           "MAX_CADENCE_HOURS", "MOON_ECLIPSE_YEAR_DAYS", "ModelType", "PresetError",
-           "SPINUP_LADDERS", "SPINUP_MARGIN", "Setup", "WINDOWS", "WindowOption", "build",
-           "cadence_hours", "model_types", "recommended_timesteps", "spinup_orbits"]
+__all__ = ["ADVANCED_SOURCE", "ALBEDO_LAW", "DEFAULT_SPINUP_ACCURACY_K", "FRAMES_PER_SOLAR_DAY",
+           "GLOBAL_BODY", "KeyState", "MAX_CADENCE_HOURS", "MOON_ECLIPSE_YEAR_DAYS", "ModelType",
+           "PresetError", "RAISE_ONLY_KEYS", "SPINUP_LADDERS", "SPINUP_MARGIN", "Setup",
+           "WINDOWS", "WindowOption", "build", "cadence_hours", "model_types",
+           "recommended_timesteps", "spinup_orbits"]
 
 #: Model type id of a global body.
 GLOBAL_BODY = "global_body"
@@ -416,6 +418,71 @@ def model_types(body: Optional[str] = None) -> List[ModelType]:
     return [_GLOBAL] if any(lowered == b.lower() for b in _GLOBAL.bodies) else []
 
 
+#: Keys a setup may write that an edit of its config may raise but never
+#: lower (:meth:`Setup.check`): radiation.max_neighbors, which a terrain
+#: setup raises so that no face's view factor is cut off.
+RAISE_ONLY_KEYS: Tuple[str, ...] = ("radiation.max_neighbors",)
+
+#: Source of a key set by :meth:`Setup.with_edits` (the Advanced editor).
+ADVANCED_SOURCE = "user (advanced)"
+
+# Keys the setup form chooses, which an Advanced edit may not set: the form is the one
+# place for each, and the spin-up length and its checks depend on the body, level and window.
+_FORM_KEYS = {
+    "simulation.body": "the body",
+    "simulation.start_time": "choice start_time",
+    "simulation.duration_days": "the window (choice duration_days for a custom window)",
+    "simulation.timesteps": "the window (choice timesteps for a custom window)",
+    "mesh.resolution": "choice resolution",
+    "thermal.threads": "choice threads",
+}
+_FORM_LOCK = "chosen in the setup form: {what}"
+_JOB_LOCK = ("set by the job: ptm.jobs.submit gives the engine its output folder with "
+             "--output (choice output_directory in a script)")
+_SPINUP_LOCK = ("set from the accuracy criterion (choice spinup_accuracy_K), the one spin-up "
+                "control")
+_SPINUP_LOCK_DEFAULT = (_SPINUP_LOCK + "; the measured spin-up lengths hold this key at its "
+                        "engine default")
+
+
+@dataclass(frozen=True)
+class KeyState:
+    """One engine key of a setup, as the Advanced editor shows it (:meth:`Setup.key_states`).
+
+    Attributes
+    ----------
+    key : str
+        Dotted engine key.
+    value : object
+        Value the run uses: the one written in the config, else the engine
+        default (:data:`ptm.config.NO_DEFAULT` where there is none).
+    source : str
+        ``"preset"``, ``"identity"`` or ``"user"`` as in :attr:`Setup.changed`,
+        :data:`ADVANCED_SOURCE` for an Advanced edit, or ``"engine default"``
+        for a key the config does not write.
+    reason : str
+        The reason in :attr:`Setup.changed`; ``""`` for an engine default.
+    preset_value : object
+        Value before any Advanced edit.
+    editable : bool
+        False for a key :meth:`Setup.with_edits` refuses.
+    locked : str
+        Why the key cannot be edited; ``""`` when it can.
+    minimum : object
+        For a key that may be raised but not lowered, the smallest value an
+        edit may set; None otherwise.
+    """
+
+    key: str
+    value: Any
+    source: str
+    reason: str
+    preset_value: Any
+    editable: bool
+    locked: str
+    minimum: Any
+
+
 @dataclass(frozen=True)
 class Setup:
     """A built config with the reason for each key the preset wrote.
@@ -435,16 +502,23 @@ class Setup:
         engine order. ``source`` is ``"user"`` (from an argument or a choice),
         ``"preset"`` (a value the preset chose that differs from the engine
         default, and the spin-up length from :data:`SPINUP_LADDERS` and its
-        resolution checks whatever its value) or ``"identity"`` (written
+        resolution checks whatever its value), ``"identity"`` (written
         although it equals the engine default, so the config does not depend
-        on it).
+        on it) or :data:`ADVANCED_SOURCE` (an edit, :meth:`with_edits`).
     issues : list of ptm.config.Issue
         :func:`ptm.config.validate` of ``config``, then the preset's own
         warnings: a level above the one the spin-up ladder ran on, a level
         above 6 (output size), a Europa start date that is not one of the
-        ladder's, and a custom output step longer than the cadence offered.
+        ladder's, and a custom output step longer than the cadence offered;
+        after edits, :meth:`check` and a warning per edit that can change
+        the temperatures.
     header : str
         Comment at the top of the written config.
+    edits : dict
+        ``{key: value}`` of the edits applied by :meth:`with_edits`, in
+        engine order; empty for a setup as built.
+    preset : Setup or None
+        The setup as built, before the edits; None for a setup as built.
     """
 
     model_type: str
@@ -456,6 +530,8 @@ class Setup:
     changed: List[Tuple[str, Any, str, str]]
     issues: List[config.Issue]
     header: str
+    edits: Dict[str, Any] = field(default_factory=dict)
+    preset: Optional["Setup"] = None
 
     def dumps(self) -> str:
         """The config as YAML text, ``ptm.config.dumps(self.config, header=self.header)``."""
@@ -477,6 +553,9 @@ class Setup:
         str
         """
         choices = {k: self.choices[k] for k in sorted(self.choices)}
+        edits = ""
+        if self.edits:
+            edits = f"setup = setup.with_edits({self.edits!r})\n"
         return (
             f'"""Build the {self.model_type} setup of {self.body} again and write its config."""\n'
             "import ptm.config\n"
@@ -485,8 +564,216 @@ class Setup:
             f"setup = ptm.presets.build({self.model_type!r}, body={self.body!r}, "
             f"where={self.where!r},\n"
             f"                          window={self.window!r}, choices={choices!r})\n"
+            + edits +
             f"with open({path!r}, \"w\") as fh:\n"
             "    fh.write(ptm.config.dumps(setup.config, header=setup.header))\n")
+
+    def check(self, edited: Mapping[str, Any]) -> List[config.Issue]:
+        """Issues of an edited copy of this config, e.g. from the Advanced editor.
+
+        :func:`ptm.config.validate` of ``edited``, then an error for each key
+        of :data:`RAISE_ONLY_KEYS` that this setup wrote and the edit sets
+        lower (or removes, which gives the engine default): the preset chose
+        that value so the run is accurate, and an edit may raise it, never
+        lower it. A value the engine cannot read is left to validate().
+
+        Parameters
+        ----------
+        edited : mapping
+            The edited config, nested by section.
+
+        Returns
+        -------
+        list of ptm.config.Issue
+        """
+        issues = config.validate(edited)
+        specs = config.schema()
+        ours, theirs = _flat(self.config, specs), _flat(edited, specs)
+        reasons = {key: reason for key, _, _, reason in self.changed}
+        for key in RAISE_ONLY_KEYS:
+            if key not in ours:
+                continue
+            _, floor = config._read(ours, key)
+            ok, value = config._read(theirs, key)
+            if not ok or value >= floor:
+                continue
+            shown = (f"left out (engine default {value!r})" if key not in theirs
+                     else repr(theirs[key]))
+            issues.append(config.Issue(
+                key, "error",
+                f"{key} is {shown}, below the {floor!r} this setup chose: it may be raised, "
+                f"never lowered. The setup's reason: {reasons.get(key, '')}",
+                f"Set {key} to {floor!r} or more."))
+        return issues
+
+    def _edit_rule(self, key: str, flat: Mapping[str, Any]) -> Tuple[str, Any]:
+        """``(why the key is locked or "", smallest value an edit may set or None)``.
+
+        ``flat`` is this (unedited) setup's config, flattened.
+        """
+        if key in _FORM_KEYS:
+            return _FORM_LOCK.format(what=_FORM_KEYS[key]), None
+        if key == "output.directory":
+            return _JOB_LOCK, None
+        if _is_spinup_key(key):
+            return (_SPINUP_LOCK if key in flat else _SPINUP_LOCK_DEFAULT), None
+        if key in config.VF_METHOD_KEYS and key not in config.VF_KEYS_ALLOWED_ABOVE_DEFAULT:
+            return config.VF_NOT_OFFERED, None
+        floor = None
+        if key in config.VF_KEYS_ALLOWED_ABOVE_DEFAULT:
+            floor = config.schema()[key].default        # validate() refuses less
+        if key in RAISE_ONLY_KEYS and key in flat:
+            ok, written = config._read(flat, key)
+            if ok and (floor is None or written > floor):
+                floor = written
+        return "", floor
+
+    def key_states(self) -> List[KeyState]:
+        """Every engine key with its value here, where it comes from, and whether an edit may set it.
+
+        A key may not be edited when the setup form chooses it (body, start,
+        window, level, threads), when the job sets it (the output folder),
+        when it sets the spin-up (the length follows from the accuracy
+        criterion, the one spin-up control), and when it is a view-factor
+        method key (:data:`ptm.config.VF_METHOD_KEYS`; setup offers standard
+        sparse view factors only) other than one that may be raised
+        (:data:`ptm.config.VF_KEYS_ALLOWED_ABOVE_DEFAULT`). A key of
+        :data:`RAISE_ONLY_KEYS` the setup wrote may be raised, not lowered.
+
+        Returns
+        -------
+        list of KeyState
+            One per key of :func:`ptm.config.schema`, in engine order.
+        """
+        specs = config.schema()
+        base = self.preset or self
+        base_flat = _flat(base.config, specs)
+        rows = {key: (value, source, reason) for key, value, source, reason in self.changed}
+        out = []
+        for key, spec in specs.items():
+            value, source, reason = rows.get(key, (spec.default, "engine default", ""))
+            locked, floor = base._edit_rule(key, base_flat)
+            out.append(KeyState(key, value, source, reason, base_flat.get(key, spec.default),
+                                not locked, locked, floor))
+        return out
+
+    def with_edits(self, edits: Mapping[str, Any], *, text: bool = False) -> "Setup":
+        """This setup with keys set by hand (the Advanced editor), each marked and recorded.
+
+        Each value is converted as the engine reads it
+        (:func:`ptm.config.engine_value`). An edit is refused when the key
+        may not be edited (:meth:`key_states`: a key the form chooses, the
+        output folder, a spin-up key, a view-factor method key) or the value
+        is below the smallest one allowed (a key that may be raised, never
+        lowered). An edit equal to the value the setup already has changes
+        nothing and is dropped.
+
+        Every edited key is in :attr:`changed` with source
+        :data:`ADVANCED_SOURCE` and a reason that keeps the preset's value
+        and reason beside it; the header lists the edits, so the written
+        config records them; the issues are :meth:`check` of the edited
+        config, the preset's own warnings, and a warning for each edit
+        outside ``output:``, since the spin-up length was measured without
+        it.
+
+        Parameters
+        ----------
+        edits : mapping
+            ``{dotted key: value}``. A value is converted as the engine reads
+            it, e.g. ``"1e3"`` for a number key gives 1000.0.
+        text : bool, optional
+            True: each value is the YAML text of the value, as typed after
+            ``key:`` in a config file (``[0.1, 0.5]`` for a list), read with
+            :func:`ptm.config.read_value`. The key is checked before its text
+            is read.
+
+        Returns
+        -------
+        Setup
+            A new setup; this one if no edit changes a value. Its
+            :meth:`script` builds the same setup and applies the same edits.
+
+        Raises
+        ------
+        PresetError
+            For a setup that already holds edits (give every edit at once),
+            an unknown key, a key that may not be edited, a value the engine
+            cannot read or would read otherwise, or a value below the
+            smallest allowed. The message names the key and why.
+        """
+        if self.preset is not None:
+            raise PresetError("This setup already holds Advanced edits. Apply every edit at "
+                              "once, to the setup as built.")
+        if not isinstance(edits, Mapping):
+            raise PresetError(f"edits must be a mapping of key to value, not "
+                              f"{type(edits).__name__}.")
+        specs = config.schema()
+        order = list(specs)
+        flat = _flat(self.config, specs)
+        rows = {key: (value, source, reason) for key, value, source, reason in self.changed}
+        applied: Dict[str, Any] = {}
+        for key in edits:
+            if not isinstance(key, str) or key not in specs:
+                raise PresetError(f"{key!r} is not a config key the engine reads, so it "
+                                  f"cannot be edited.")
+        for key in sorted(edits, key=order.index):
+            locked, floor = self._edit_rule(key, flat)
+            if locked:
+                raise PresetError(f"{key} cannot be edited: {locked}.")
+            try:
+                value = (config.read_value if text else config.engine_value)(key, edits[key])
+            except ValueError as exc:
+                raise PresetError(f"{key}: {exc}") from None
+            if floor is not None and value < floor:
+                why = rows[key][2] if key in rows else (
+                    f"{key} is a view-factor key; {config.VF_NOT_OFFERED} below its engine "
+                    f"default.")
+                raise PresetError(f"{key} = {value!r} is below {floor!r}, the smallest allowed: "
+                                  f"it may be raised, never lowered. {why}")
+            if _same(value, flat.get(key, specs[key].default)):
+                continue
+            applied[key] = value
+        if not applied:
+            return self
+
+        cfg = copy.deepcopy(self.config)
+        changed = dict(rows)
+        lines = []
+        for key, value in applied.items():
+            *path, leaf = key.split(".")
+            node = cfg
+            for part in path:
+                node = node.setdefault(part, {})
+            node[leaf] = value
+            if key in rows:
+                before, source, reason = rows[key]
+                was = f"the preset wrote {config._scalar(before)}, source {source}"
+                changed[key] = (value, ADVANCED_SOURCE,
+                                f"Edited in the Advanced editor; {was}: {reason}")
+            else:
+                default = specs[key].default
+                was = ("engine default " + config._scalar(default) if specs[key].has_default
+                       else "no engine default")
+                changed[key] = (value, ADVANCED_SOURCE,
+                                f"Edited in the Advanced editor; not written by the preset "
+                                f"({was}).")
+            lines.append(f"  {key}: {config._scalar(value)} ({was})")
+        header = (self.header + "\nAdvanced edits, not part of the preset (source "
+                  f"{ADVANCED_SOURCE!r} in the review):\n" + "\n".join(lines))
+        own = [i for i in self.issues if i not in config.validate(self.config)]
+        issues = self.check(cfg) + own
+        for key, value in applied.items():
+            if key.split(".", 1)[0] == "output":
+                continue
+            issues.append(config.Issue(
+                key, "warning",
+                f"{key} was edited away from the preset. The preset's spin-up length was "
+                f"measured without this change, so the accuracy criterion is not checked for it.",
+                "Check the spin-up for this change (a run with a longer spin-up should not "
+                "differ by more than the criterion), or undo the edit."))
+        return replace(self, config=cfg,
+                       changed=[(key, *changed[key]) for key in sorted(changed, key=order.index)],
+                       issues=issues, header=header, edits=applied, preset=self)
 
     def diff(self, other: Mapping[str, Any]) -> List[Tuple[str, Any, Any, str]]:
         """Keys whose value differs between this config and another, with the reason.

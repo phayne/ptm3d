@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -22,7 +23,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from . import engine_defaults, engine_schema
 
 __all__ = ["ENGINE_ENV_VF_NAMES", "ENGINE_ENV_VF_PREFIXES", "Issue", "KeySpec", "NO_DEFAULT",
-           "VF_METHOD_KEYS", "dumps", "loads", "schema", "validate"]
+           "VF_METHOD_KEYS", "VF_NOT_OFFERED", "dumps", "engine_value", "loads", "read_value",
+           "schema", "validate"]
 
 
 class _NoDefault:
@@ -242,7 +244,9 @@ _BUILDER_TEXT = {
     "mc": ("Monte Carlo", "radiation.use_monte_carlo_vf: true"),
 }
 
-_VF_NOT_OFFERED = "not offered in setup: standard sparse view factors only"
+#: Why setup refuses a view-factor method key away from its default.
+VF_NOT_OFFERED = "not offered in setup: standard sparse view factors only"
+_VF_NOT_OFFERED = VF_NOT_OFFERED
 
 #: engine_env variables that change how view factors are built or what the
 #: radiation exchange uses, from the engine's getenv calls: every PTM_HMATRIX_*
@@ -908,6 +912,99 @@ def _plain_thermophysical_issue(key: str, leaf: str, name: str, value: Any, gene
     if generic:
         return Issue(key, severity, message, f"Set generic_body.surface.{name} instead.")
     return Issue(key, severity, message, _builtin_action(name, value, flat))
+
+
+def engine_value(key: str, value: Any) -> Any:
+    """The value the engine reads for one key, as a plain Python value.
+
+    Each scalar is converted as yaml-cpp converts it for the key's type, so
+    the text ``"1e3"`` for a number key gives 1000.0, ``"yes"`` for a bool key
+    gives True, and a number for a text key gives the text it is written as.
+    The items of a list key are converted the same way. A value the engine
+    would stop on, or read as something other than it seems (an integer
+    with a leading 0, which it reads as octal), is refused, and so is a
+    number that is not finite.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key, as in :func:`schema`.
+    value : object
+        Value as loaded from YAML (see :func:`loads`), or text.
+
+    Returns
+    -------
+    object
+        bool, int, float or str for a scalar key (``"auto"`` stays text for
+        ``radiation.gpu_batch_size``, where the engine reads it as 0); a list
+        for a list key.
+
+    Raises
+    ------
+    ValueError
+        If ``key`` is not an engine key or the value is refused; the message
+        says what to give instead.
+    """
+    spec = schema().get(key) if isinstance(key, str) else None
+    if spec is None:
+        raise ValueError(f"{key!r} is not a config key the engine reads.")
+    issue = _type_issue(key, spec, value)
+    if issue is not None and not (spec.type == "str" and issue.severity == "warning"):
+        raise ValueError(f"{issue.message} {issue.action}")
+    if spec.type.startswith("list["):
+        elem = spec.type[5:-1]
+        if value is None or elem == "dict":
+            return value
+        items = [_engine_read(_CTYPE[elem], v)[1] for v in value]
+        bad = [v for v in items if isinstance(v, float) and not math.isfinite(v)]
+        if bad:
+            raise ValueError(f"{key} holds a number that is not finite ({bad[0]!r}). Give "
+                             f"finite numbers.")
+        return items
+    if key == "radiation.gpu_batch_size" and value == "auto":
+        return value
+    _, read = _engine_read(_ctype(key, spec.type), value)
+    if isinstance(read, float) and not math.isfinite(read):
+        raise ValueError(f"{key} = {value!r} is not a finite number. Give a finite number.")
+    return read
+
+
+def read_value(key: str, text: str) -> Any:
+    """The value the engine reads for one key from the text of its YAML value.
+
+    The text is what would follow ``key:`` in a config file. It is loaded
+    as :func:`loads` loads a config (YAML 1.2 core scalars, as the engine's
+    parser), then converted by :func:`engine_value`. A list is written in
+    flow style, e.g. ``[0.1, 0.5]``.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    text : str
+        YAML text of the value.
+
+    Returns
+    -------
+    object
+        As :func:`engine_value`.
+
+    Raises
+    ------
+    ValueError
+        If the text is not YAML, or :func:`engine_value` refuses the value.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"the value of {key} must be given as text, not "
+                         f"{type(text).__name__}.")
+    yaml, loader, _ = _yaml()
+    try:
+        value = yaml.load(text, Loader=loader)
+    except yaml.YAMLError as exc:
+        problem = getattr(exc, "problem", None) or "not readable"
+        raise ValueError(f"the text {text!r} given for {key} is not a YAML value "
+                         f"({problem}).") from None
+    return engine_value(key, value)
 
 
 # --------------------------------------------------------------------------

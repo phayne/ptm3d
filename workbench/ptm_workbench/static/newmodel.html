@@ -65,6 +65,20 @@
     <table class="table changed"><thead><tr><th>Key</th><th>Value</th><th>Engine default</th><th>Source</th><th>Reason</th></tr></thead>
       <tbody id="changed-body"></tbody></table>
 
+    <details id="advanced" class="advanced">
+      <summary>Advanced: every engine key <span id="adv-count" class="muted small"></span></summary>
+      <p class="muted small">Every key the engine reads, from ptm.config.schema, with the value this run uses and where it comes from. An edit is the value as you would write it after the key in a config file; Apply sends the edits to the server, where ptm checks and reads them as the engine does, marks them in the review and records them in the config. A key without an edit field cannot be edited here, and says why.</p>
+      <div class="adv-bar">
+        <input id="adv-search" type="search" spellcheck="false" placeholder="Search keys, sections and docs" aria-label="Search keys">
+        <label class="small"><input id="adv-written" type="checkbox"> Written and edited keys only</label>
+      </div>
+      <table class="table adv"><thead><tr><th>Key</th><th>Type</th><th>Value</th><th>Engine default</th><th>Source</th><th>Edit</th></tr></thead>
+        <tbody id="adv-body"></tbody></table>
+      <p class="adv-actions"><button id="adv-apply" type="button">Apply edits and review again</button>
+        <button id="adv-clear" type="button">Clear all edits</button>
+        <span id="adv-pending" class="small" aria-live="polite"></span></p>
+    </details>
+
     <h3>Config (<span id="config-file"></span>)</h3>
     <pre id="yaml" class="code"></pre>
 
