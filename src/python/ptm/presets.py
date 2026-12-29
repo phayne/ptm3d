@@ -15,7 +15,10 @@ solar day, one seasonal year, or a span chosen by the user.
 
 The spin-up length follows from one accuracy criterion (choice
 ``spinup_accuracy_K``, default 0.5 K) and the measured ladders in
-:mod:`ptm.spinup_ladders`; a body without a measured ladder is refused.
+:mod:`ptm.spinup_ladders`; a body without a measured ladder is refused. At or
+above the level of a resolution check, the length is the larger of the
+ladder's and the check's. The criterion bounds the spin-up error of the
+surface temperature only, not the accuracy of the model.
 
 Examples
 --------
@@ -76,22 +79,83 @@ SPINUP_MARGIN = 2.0
 # Hapke directional-hemispheric law on every body; false (the engine default)
 # is the Hayne et al. (2017) Eq. A8 law with the body's coefficients from the
 # engine table, which for a body without coefficients (Europa) is a constant
-# albedo. Every preset uses the engine default: on the Moon because it
-# reproduces the fits of Hayne et al. (2017, JGR Planets), on the other bodies
-# to apply the same law everywhere. The spin-up ladder of a preset must have
-# been measured with the same law, or build() refuses. The reason for either
-# value of every body is in _ALBEDO_REASONS.
+# albedo. Every preset uses the engine default. On the Moon that is decided:
+# it reproduces the fits of Hayne et al. (2017, JGR Planets). On Europa and
+# Mercury it is provisional, the engine default awaiting confirmation. The
+# spin-up ladder of a preset must have been measured with the same law, or
+# build() refuses. The reason for either value of every body is in
+# _ALBEDO_REASONS; the header of the written config prints the law and status.
+_PROVISIONAL = "provisional: engine default, awaiting confirmation"
 ALBEDO_LAW: Dict[str, Dict[str, Any]] = {
-    "global_body/Moon": {"incidence_angle_albedo": False, "status": "decided"},
-    "global_body/Europa": {"incidence_angle_albedo": False, "status": "decided"},
-    "global_body/Mercury": {"incidence_angle_albedo": False, "status": "decided"},
+    "global_body/Moon": {"incidence_angle_albedo": False,
+                         "status": "decided (Hayne et al. 2017 fits)"},
+    "global_body/Europa": {"incidence_angle_albedo": False, "status": _PROVISIONAL},
+    "global_body/Mercury": {"incidence_angle_albedo": False, "status": _PROVISIONAL},
 }
+
+# Bodies whose Hayne law coefficients in the engine table are the fits of
+# Hayne et al. (2017); another body's coefficients only use the Eq. A8 form.
+_HAYNE_2017_FITS = ("Moon",)
 
 
 def _coefficients(name: str) -> str:
     """``"a = 0.06, b = 0.25"``: the Hayne law coefficients of a body in the engine table."""
     a, b = body_capabilities.capability_for(name)["albedoCoef"]
     return f"a = {a:g}, b = {b:g}"
+
+
+def _law_text(name: str, hapke: bool) -> str:
+    """The albedo law a setup runs with, e.g. ``"Hayne 2017 A8, a=0.06 b=0.25"``."""
+    if hapke:
+        return "Hapke directional-hemispheric"
+    row = body_capabilities.capability_for(name)
+    if not row["albedoCoef"]:
+        return f"constant {row['albedo']:g}"
+    a, b = row["albedoCoef"]
+    form = "Hayne 2017 A8" if name in _HAYNE_2017_FITS else "Hayne A8 form"
+    return f"{form}, a={a:g} b={b:g}"
+
+
+# Bodies whose solar day is one orbit around their planet (synchronous
+# rotation), so N day/night cycles of spin-up are N orbits. The spin-up length
+# of any other body is written in solar days.
+_SYNCHRONOUS = ("Moon", "Europa")
+
+
+def _length_text(name: str, n: float) -> str:
+    """A spin-up length in words: ``"16 orbits"``, or for Mercury ``"4 solar days (...)"``."""
+    plural = "" if n == 1 else "s"
+    if name in _SYNCHRONOUS:
+        return f"{n:g} orbit{plural}"
+    return (f"{n:g} solar day{plural} (thermal.equilibration_orbits counts day/night "
+            f"cycles)")
+
+
+def _k(error: float) -> str:
+    """A measured error [K] to 2 significant figures: ``"0.19"``, ``"0.050"``, ``"1.5e-05"``."""
+    return f"{error:#.2g}"
+
+
+def _k_up(value: float) -> str:
+    """Like :func:`_k`, rounded up, so the printed lowest criterion is one that is accepted."""
+    if value <= 0:
+        return _k(value)
+    step = 10.0 ** (math.floor(math.log10(value)) - 1)
+    return _k(math.ceil(value / step - 1e-9) * step)
+
+
+# What the spin-up criterion covers, in the spin-up reason and the header.
+_SPINUP_SCOPE = ("Surface temperature only; deeper temperatures settle more slowly (not "
+                 "measured); this is spin-up error, not model accuracy.")
+
+# Note on a measured ladder, added to the spin-up reason and to the refusal of
+# a criterion below the ladder's range.
+_LADDER_NOTES = {
+    "global_body/Europa": (
+        " The smallest criterion offered (0.082 K) rests on N=256, whose 0.041 K error is a "
+        "single step of unknown cause between N=256 and the N=512 reference; N=1024 differs "
+        "from N=512 by at most 7.6e-06 K."),
+}
 
 
 # Moon temperatures, Hapke minus Hayne: measured with the engine on ico3, one
@@ -119,14 +183,16 @@ _ALBEDO_REASONS: Dict[str, Dict[bool, str]] = {
     "Europa": {
         True: ("Hapke directional-hemispheric albedo law, as in the Europa quickstart. The "
                "albedo rises from 0.50 at normal incidence to about 0.60 at 60 deg, about 7 K "
-               "colder at 60 deg noon than the engine default (false), which for Europa is a "
-               "constant 0.5 because the engine has no Hayne et al. (2017) coefficients for it. "
-               "The Hapke parameters are not fitted to Europa data."),
+               "colder at 60 deg noon (radiative-equilibrium estimate) than the engine default "
+               "(false), which for Europa is a constant 0.5 because the engine has no Hayne et "
+               "al. (2017) coefficients for it. The Hapke parameters are not fitted to Europa "
+               "data."),
         False: ("Engine default: a constant albedo of 0.5, because the engine has no Hayne et "
-                "al. (2017) coefficients for Europa. Used because the presets apply the engine "
-                "default on every body; the constant is not fitted to Europa data. The "
-                "alternative (true), the Hapke law of the Europa quickstart, is about 7 K colder "
-                "at 60 deg noon and is not fitted to Europa data either." + _ALBEDO_WRITTEN),
+                "al. (2017) coefficients for Europa. Provisional: the engine default, awaiting "
+                "confirmation; the constant is not fitted to Europa data. The alternative "
+                "(true), the Hapke law of the Europa quickstart, is about 7 K colder at 60 deg "
+                "noon (radiative-equilibrium estimate) and is not fitted to Europa data either."
+                + _ALBEDO_WRITTEN),
     },
     "Mercury": {
         True: ("Hapke directional-hemispheric albedo law. Its effect against the engine default "
@@ -135,8 +201,9 @@ _ALBEDO_REASONS: Dict[str, Dict[bool, str]] = {
         False: ("Engine default: the Hayne et al. (2017) Eq. A8 form with the engine's Mercury "
                 f"coefficients {_coefficients('Mercury')} (albedo 0.07 at normal incidence, "
                 "0.117 at 60 deg and 0.23 at grazing; about 7 K colder at 60 deg than a constant "
-                "0.07). Used because the presets apply the engine default on every body. The "
-                "coefficients have no stated Mercury provenance." + _ALBEDO_WRITTEN),
+                "0.07, a radiative-equilibrium estimate). Provisional: the engine default, "
+                "awaiting confirmation. The coefficients have no stated Mercury provenance."
+                + _ALBEDO_WRITTEN),
     },
 }
 
@@ -188,7 +255,7 @@ _START_DATE_WARNING = {
 
 # Note on the output cadence of a body, added to the timesteps reason.
 _CADENCE_NOTE = {
-    "Europa": (" The 2.5 h Jupiter eclipse each orbit is sampled by about three frames; for "
+    "Europa": (" The 2.6 h Jupiter eclipse each orbit is sampled by about three frames; for "
                "eclipse cooling use 1-minute steps (examples/quickstart_europa_eclipse.yaml)."),
 }
 
@@ -362,9 +429,10 @@ class Setup:
         ``(key, value, source, reason)`` for every key in ``config``, in
         engine order. ``source`` is ``"user"`` (from an argument or a choice),
         ``"preset"`` (a value the preset chose that differs from the engine
-        default, and the spin-up length from :data:`SPINUP_LADDERS` whatever
-        its value) or ``"identity"`` (written although it equals the engine
-        default, so the config does not depend on it).
+        default, and the spin-up length from :data:`SPINUP_LADDERS` and its
+        resolution checks whatever its value) or ``"identity"`` (written
+        although it equals the engine default, so the config does not depend
+        on it).
     issues : list of ptm.config.Issue
         :func:`ptm.config.validate` of ``config``, then the preset's own
         warnings: a level above the one the spin-up ladder ran on, a level
@@ -498,7 +566,9 @@ def spinup_orbits(model_type: str, body: str,
     measured N have a worst error, over every face, output frame and tested
     start date, of at most ``accuracy_K /`` :data:`SPINUP_MARGIN`
     (:func:`_shortest_settled`). A criterion looser than the error of the
-    smallest measured N gives that N.
+    smallest measured N gives that N. This is the length from the ladder
+    alone; :func:`build` writes a longer one at or above the level of a
+    resolution check that needs it.
 
     Parameters
     ----------
@@ -537,9 +607,9 @@ def spinup_orbits(model_type: str, body: str,
     raise PresetError(
         f"A spin-up accuracy of {accuracy_K:g} K needs a measured error of at most "
         f"{target:g} K ({SPINUP_MARGIN:g}x margin), but the spin-up ladder of {key} was "
-        f"measured only from N={_ladder_range(row)}, so criteria from "
-        f"{SPINUP_MARGIN * row['ladder'][-1]['worst_max_K']:g} K up are offered. Lengths "
-        f"outside the measured ladder are not extrapolated.")
+        f"measured only from N={_ladder_range(_body_name(body), row)}, so criteria from "
+        f"{_k_up(SPINUP_MARGIN * row['ladder'][-1]['worst_max_K'])} K up are offered. Lengths "
+        f"outside the measured ladder are not extrapolated." + _LADDER_NOTES.get(key, ""))
 
 
 def _shortest_settled(rungs: Sequence[Mapping[str, Any]], target: float) -> Optional[int]:
@@ -558,11 +628,11 @@ def _shortest_settled(rungs: Sequence[Mapping[str, Any]], target: float) -> Opti
     return index
 
 
-def _ladder_range(row: Mapping[str, Any]) -> str:
-    """``"16 to 64 orbits (0.235 to 0.0004 K worst over 4 start dates)"``."""
+def _ladder_range(name: str, row: Mapping[str, Any]) -> str:
+    """``"16 to 64 orbits, 0.19 to 0.00042 K worst over 4 start dates"``."""
     first, last = row["ladder"][0], row["ladder"][-1]
-    return (f"{first['N']:g} to {last['N']:g} orbits ({first['worst_max_K']:g} to "
-            f"{last['worst_max_K']:g} K worst over {_dates_text(len(row['dates']))})")
+    return (f"{first['N']:g} to {_length_text(name, last['N'])}, {_k(first['worst_max_K'])} "
+            f"to {_k(last['worst_max_K'])} K worst over {_dates_text(len(row['dates']))}")
 
 
 def _dates_text(count: int) -> str:
@@ -680,7 +750,8 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
         For an unknown model type, body, place, window or choice, a value of
         the wrong type or range, a window the body does not have (a
         seasonal window on Mercury or Europa), no measured spin-up ladder,
-        or an accuracy criterion no measured spin-up length meets.
+        or an accuracy criterion no measured spin-up length meets (on the
+        ladder, or on a resolution check at or below the chosen level).
     """
     if model_type != GLOBAL_BODY:
         raise PresetError(f"Unknown model type {model_type!r}. Offered: {GLOBAL_BODY!r}.")
@@ -695,8 +766,12 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     given = _check_choices(dict(choices or {}), window)
     defaults = _GLOBAL.defaults(name)
     accuracy = given.get("spinup_accuracy_K", defaults["spinup_accuracy_K"])
-    orbits, measured = spinup_orbits(model_type, name, accuracy)
+    level = given.get("resolution", defaults["resolution"])
+    ladder_n, measured = spinup_orbits(model_type, name, accuracy)
     ladder = SPINUP_LADDERS[f"{model_type}/{name}"]
+    checks = _resolution_check_lengths(name, ladder, level, accuracy)
+    orbits = max([ladder_n] + [n for _, n, _ in checks])
+    binding = next((c for c in checks if c[1] == orbits), None) if orbits > ladder_n else None
     albedo = ALBEDO_LAW.get(f"{model_type}/{name}")
     if albedo is None:
         raise PresetError(f"No albedo law chosen for {model_type}/{name}, so there is no "
@@ -741,7 +816,6 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
         put("simulation.duration_days", days, reason)
         put("simulation.timesteps", recommended_timesteps(name, days),
             f"Output every {_cadence_text(name)}: {_CADENCE_WHY}{note}")
-    level = given.get("resolution", defaults["resolution"])
     level_why = "." if "resolution" in given else (
         ": the preset's default and the level its spin-up ladder was measured on.")
     put("mesh.resolution", level, f"Icosphere level {level} ({20 * 4 ** level:,} faces)"
@@ -751,15 +825,9 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
     put("thermal.use_gpu", False, "CPU run. A GPU run goes through GPU admission instead.")
     if "threads" in given:
         put("thermal.threads", given["threads"], "CPU threads chosen.", "user")
-    rungs = ", ".join(f"N={r['N']:g} {r['worst_max_K']:g} K" for r in ladder["ladder"])
     put("thermal.equilibration_orbits", orbits,
-        f"{accuracy:g} K requested; N={orbits:g} measured {measured:g} K worst over "
-        f"{_dates_text(len(ladder['dates']))} ({SPINUP_MARGIN:g}x margin). The error is the "
-        f"largest change of surface temperature at any face and output frame against the "
-        f"reference, {ladder['reference']}; measured on icosphere level "
-        f"{ladder['resolution']} with incidence_angle_albedo "
-        f"{str(ladder['incidence_angle_albedo']).lower()} at {', '.join(ladder['dates'])}: "
-        f"{rungs}.", "preset")
+        _spinup_reason(f"{model_type}/{name}", name, ladder, accuracy, ladder_n, measured,
+                       checks, binding), "preset")
     put("thermophysical.incidence_angle_albedo", albedo_law, _ALBEDO_REASONS[name][albedo_law])
     put("radiation.enabled", False,
         "A convex sphere has no face that sees another, so no light or heat passes between "
@@ -787,14 +855,25 @@ def build(model_type: str, *, body: str, where: Optional[str] = None, window: st
         sources[key] = (value, source, reason)
     order = list(specs)
     changed = [(key, *sources[key]) for key in sorted(sources, key=order.index)]
+    if binding is None:
+        spinup = (f"{_length_text(name, orbits)}, measured {_k(measured)} K worst over "
+                  f"{_dates_text(len(ladder['dates']))}.")
+    else:
+        check, _, check_err = binding
+        spinup = (f"{_length_text(name, orbits)}, a lower bound from "
+                  f"{_dates_text(len(check['dates']))} at level {check['resolution']} "
+                  f"(measured {_k(check_err)} K there; the level-{ladder['resolution']} "
+                  f"ladder gives N={ladder_n:g}).")
     header = (f"PTM3D standard setup: {_GLOBAL.title.lower()} {name}, {window} window, "
               f"written by ptm.presets.\n"
               f"Spin-up accuracy criterion {accuracy:g} K (per-face maximum surface "
-              f"temperature error): {orbits:g} orbits, measured {measured:g} K.\n"
-              f"Albedo law: {'Hapke' if albedo_law else 'engine default'} "
-              f"(incidence_angle_albedo {str(albedo_law).lower()}), status: {albedo['status']}.")
+              f"temperature error): {spinup}\n"
+              f"{_SPINUP_SCOPE}\n"
+              f"Albedo law: {_law_text(name, albedo_law)} (incidence_angle_albedo "
+              f"{str(albedo_law).lower()}), status: {albedo['status']}.")
     issues = config.validate(cfg)
-    issues += _preset_warnings(name, given, level, orbits, accuracy, ladder, cfg["simulation"])
+    issues += _preset_warnings(name, level, ladder_n, orbits, accuracy, ladder,
+                               cfg["simulation"])
     step_h = cfg["simulation"]["duration_days"] * 24.0 / cfg["simulation"]["timesteps"]
     if step_h > cadence_hours(name) * (1 + 1e-12):
         frames = recommended_timesteps(name, cfg["simulation"]["duration_days"])
@@ -811,16 +890,86 @@ _CADENCE_WHY = ("a smooth sphere has no brief sunlit flashes behind horizons, so
                 "terrain cadence advisor does not apply.")
 
 
-def _preset_warnings(name: str, given: Mapping[str, Any], level: int, orbits: float,
-                     accuracy: float, ladder: Mapping[str, Any],
-                     sim: Mapping[str, Any]) -> List[config.Issue]:
+def _resolution_check_lengths(name: str, ladder: Mapping[str, Any], level: int,
+                              accuracy: float) -> List[Tuple[Mapping[str, Any], float, float]]:
+    """``(check, N, error at N)`` for each resolution check at or below a level.
+
+    N is the shortest settled length of the check (:func:`_shortest_settled`).
+    A check covers fewer start dates than its ladder, and a failing date
+    proves a length too short, so N is a lower bound: :func:`build` writes
+    the larger of it and the ladder's length.
+
+    Raises
+    ------
+    PresetError
+        If a check at or below the level meets the criterion at no measured N.
+    """
+    target = accuracy / SPINUP_MARGIN
+    out = []
+    for check in ladder.get("resolution_checks", []):
+        if check["resolution"] > level:
+            continue
+        index = _shortest_settled(check["ladder"], target)
+        if index is None:
+            raise PresetError(
+                f"At icosphere level {level}, a spin-up accuracy of {accuracy:g} K needs a "
+                f"measured error of at most {target:g} K ({SPINUP_MARGIN:g}x margin) at level "
+                f"{check['resolution']} too, but the spin-up there was measured only from "
+                f"N={_ladder_range(name, check)}, so at this level criteria from "
+                f"{_k_up(SPINUP_MARGIN * check['ladder'][-1]['worst_max_K'])} K up are offered. "
+                f"Lengths outside the measured ladder are not extrapolated.")
+        rung = check["ladder"][index]
+        out.append((check, float(rung["N"]), float(rung["worst_max_K"])))
+    return out
+
+
+def _rungs_text(rungs: Sequence[Mapping[str, Any]]) -> str:
+    """``"N=16 0.19 K, N=32 0.019 K"``."""
+    return ", ".join(f"N={r['N']:g} {_k(r['worst_max_K'])} K" for r in rungs)
+
+
+def _spinup_reason(key: str, name: str, ladder: Mapping[str, Any], accuracy: float,
+                   ladder_n: float, measured: float,
+                   checks: Sequence[Tuple[Mapping[str, Any], float, float]],
+                   binding: Optional[Tuple[Mapping[str, Any], float, float]]) -> str:
+    """The reason for thermal.equilibration_orbits.
+
+    ``ladder_n`` and ``measured``: the ladder's length and its error;
+    ``checks``: :func:`_resolution_check_lengths`; ``binding``: the check
+    whose length is written, or None when the ladder's is.
+    """
+    dates = _dates_text(len(ladder["dates"]))
+    if binding is None:
+        head = (f"{accuracy:g} K requested; N={ladder_n:g} measured {_k(measured)} K worst over "
+                f"{dates} ({SPINUP_MARGIN:g}x margin).")
+    else:
+        check, n, _ = binding
+        head = (f"{accuracy:g} K requested; N={n:g}, the larger of N={ladder_n:g} from the "
+                f"ladder ({_k(measured)} K worst over {dates}, {SPINUP_MARGIN:g}x margin) and "
+                f"N={n:g} from the level-{check['resolution']} check, a lower bound from "
+                f"{_dates_text(len(check['dates']))}.")
+    text = (f"{head} The error is the largest change of surface temperature at any face and "
+            f"output frame against the reference, {ladder['reference']}; measured on icosphere "
+            f"level {ladder['resolution']} with incidence_angle_albedo "
+            f"{str(ladder['incidence_angle_albedo']).lower()} at {', '.join(ladder['dates'])}: "
+            f"{_rungs_text(ladder['ladder'])}.")
+    if ladder_n == ladder["ladder"][0]["N"]:
+        text += f" N={ladder_n:g} is the shortest measured."
+    for check, _, _ in checks:
+        text += _resolution_check_text(name, check, accuracy, applies=True)
+    return text + _LADDER_NOTES.get(key, "") + " " + _SPINUP_SCOPE
+
+
+def _preset_warnings(name: str, level: int, ladder_n: float, orbits: float, accuracy: float,
+                     ladder: Mapping[str, Any], sim: Mapping[str, Any]) -> List[config.Issue]:
     """Warnings where a setup leaves what its spin-up ladder was measured on.
 
     A level above the ladder's (faces closer to the poles; the ladder's
-    resolution checks are quoted, and one at or below the chosen level
-    lengthens the suggested recheck), a level above
+    resolution checks are quoted, and a level neither the ladder nor a check
+    ran on is said to be not measured), a level above
     :data:`_SIZE_WARNING_ABOVE_LEVEL` (the output size), and, for a body in
     :data:`_START_DATE_WARNING`, a start date that is not one of the ladder's.
+    ``ladder_n`` is the ladder's length, ``orbits`` the length written.
     """
     issues = []
     frames = sim["timesteps"]
@@ -834,20 +983,19 @@ def _preset_warnings(name: str, given: Mapping[str, Any], level: int, orbits: fl
 
     if level > tested:
         message = (
-            f"The spin-up length ({orbits:g} orbits) was measured on icosphere level {tested}, "
-            f"whose faces nearest the poles are at {lat0:.1f}° latitude. At level {level} they "
-            f"reach {_polar_face_latitude(level):.1f}°, where the ground stays colder and "
-            f"settles more slowly, so polar temperatures may not have settled.")
-        again = 2 * orbits
-        for check in ladder.get("resolution_checks", []):
-            text, needed = _resolution_check_text(check, accuracy)
-            message += text
-            if check["resolution"] <= level and needed is not None:
-                again = max(again, needed)
-        if ladder.get("resolution_checks") and \
-                level > max(c["resolution"] for c in ladder["resolution_checks"]):
+            f"The spin-up length, {_length_text(name, ladder_n)}, was measured on icosphere "
+            f"level {tested}, whose faces nearest the poles are at {lat0:.1f}° latitude. At "
+            f"level {level} they reach {_polar_face_latitude(level):.1f}°, where the ground "
+            f"stays colder and settles more slowly, so polar temperatures may not have settled.")
+        checks = ladder.get("resolution_checks", [])
+        for check in checks:
+            message += _resolution_check_text(name, check, accuracy,
+                                              applies=check["resolution"] <= level)
+        if orbits > ladder_n:
+            message += f" N={orbits:g} is written."
+        if level not in {c["resolution"] for c in checks}:
             message += f" Level {level} is not measured."
-        issues.append(config.Issue("mesh.resolution", "warning", message, recheck(again)))
+        issues.append(config.Issue("mesh.resolution", "warning", message, recheck(2 * orbits)))
     if level > _SIZE_WARNING_ABOVE_LEVEL:
         faces = 20 * 4 ** level
         gigabytes = faces * frames * _BYTES_PER_FACE_FRAME / 1e9
@@ -868,22 +1016,26 @@ def _preset_warnings(name: str, given: Mapping[str, Any], level: int, orbits: fl
     return issues
 
 
-def _resolution_check_text(check: Mapping[str, Any],
-                           accuracy: float) -> Tuple[str, Optional[float]]:
-    """Sentence quoting a resolution check, and the N it needs for the criterion (or None).
+def _resolution_check_text(name: str, check: Mapping[str, Any], accuracy: float,
+                           applies: bool) -> str:
+    """Sentence quoting a resolution check and the length it needs for the criterion.
 
-    A check may cover fewer start dates than its ladder, so its N is only
-    suggested in a warning, never written.
+    ``applies``: the chosen level is at or above the check's, so its length
+    is a lower bound on the length written (the check covers fewer start
+    dates than its ladder).
     """
     dates = check["dates"]
-    rungs = ", ".join(f"N={r['N']:g} {r['worst_max_K']:.2g} K" for r in check["ladder"])
     index = _shortest_settled(check["ladder"], accuracy / SPINUP_MARGIN)
-    needed = None if index is None else float(check["ladder"][index]["N"])
-    outcome = (f"no measured length met the {accuracy:g} K criterion there" if needed is None
-               else f"the {accuracy:g} K criterion needed {needed:g} orbits there")
+    if index is None:
+        outcome = f"no measured length met the {accuracy:g} K criterion there"
+    else:
+        length = _length_text(name, check["ladder"][index]["N"])
+        outcome = (f"the {accuracy:g} K criterion needs at least {length} there, a lower bound "
+                   f"from {_dates_text(len(dates))}" if applies
+                   else f"the {accuracy:g} K criterion needed {length} there")
     return (f" At level {check['resolution']} the spin-up was measured at "
             f"{_dates_text(len(dates))} only ({', '.join(dates)}; reference "
-            f"{check['reference']}): {rungs}, so {outcome}.", needed)
+            f"{check['reference']}): {_rungs_text(check['ladder'])}, so {outcome}.")
 
 
 def _polar_face_latitude(level: int) -> float:

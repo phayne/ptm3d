@@ -17,9 +17,12 @@ preset does not write changes nothing it writes, and ``Setup.script()`` run in
 a fresh interpreter writes the same bytes. The script prints PASS, FAIL or
 ERROR per test and exits 1 if any test fails, else 0.
 
-Run directly (no pytest needed)::
+Run directly (no pytest needed), or under pytest, which calls the module's
+``setup_function``/``teardown_function`` around each test to install the
+placeholder table as the script does::
 
     python3 src/python/tests/test_presets.py
+    python3 -m pytest src/python/tests/test_presets.py
 """
 
 from __future__ import annotations
@@ -95,6 +98,22 @@ def _ladders(table):
     finally:
         live.clear()
         live.update(saved)
+
+
+# The placeholder table is installed around every test, by main() when run as a script and by
+# pytest through these two module-level hooks (no conftest, no pytest import).
+_PLACEHOLDER_STACK = contextlib.ExitStack()
+
+
+def setup_function(function=None):
+    """Install PLACEHOLDER in ptm.spinup_ladders before a test."""
+    _PLACEHOLDER_STACK.enter_context(_ladders(PLACEHOLDER))
+
+
+def teardown_function(function=None):
+    """Restore the shipped table after a test."""
+    _PLACEHOLDER_STACK.close()
+
 
 # Runs Setup.script() in a fresh interpreter with a ladder table installed first, since the
 # package table of a fresh interpreter is the shipped one.
@@ -384,8 +403,11 @@ def test_changed_lists_every_key_with_source_and_reason():
     # The spin-up reason, in the words the setup review shows.
     reason = _reasons(presets.build("global_body", body="Moon"))["thermal.equilibration_orbits"]
     assert reason.startswith(
-        "0.5 K requested; N=32 measured 0.03 K worst over 4 start dates (2x margin). "), reason
-    assert "N=8 0.9 K, N=16 0.3 K, N=32 0.03 K, N=64 0.002 K." in reason, reason
+        "0.5 K requested; N=32 measured 0.030 K worst over 4 start dates (2x margin). "), reason
+    assert "N=8 0.90 K, N=16 0.30 K, N=32 0.030 K, N=64 0.0020 K." in reason, reason
+    assert reason.endswith(" Surface temperature only; deeper temperatures settle more slowly "
+                           "(not measured); this is spin-up error, not model accuracy."), reason
+    assert "shortest measured" not in reason, reason
     assert "icosphere level 3 with incidence_angle_albedo false" in reason, reason
     one = _reasons(presets.build("global_body", body="Mercury"))["thermal.equilibration_orbits"]
     assert "worst over 1 start date (2x margin)" in one, one
@@ -553,11 +575,26 @@ def _issues(setup, key):
 
 
 def test_albedo_law_is_the_engine_default_on_every_body():
-    """Every preset writes the engine-default albedo law, decided, with a true reason per body."""
+    """Engine-default law: decided on the Moon, provisional elsewhere; the header prints it."""
     key = "thermophysical.incidence_angle_albedo"
     assert config.schema()[key].default is False
-    for name, row in presets.ALBEDO_LAW.items():
-        assert row == {"incidence_angle_albedo": False, "status": "decided"}, (name, row)
+    provisional = "provisional: engine default, awaiting confirmation"
+    assert presets.ALBEDO_LAW == {
+        "global_body/Moon": {"incidence_angle_albedo": False,
+                             "status": "decided (Hayne et al. 2017 fits)"},
+        "global_body/Europa": {"incidence_angle_albedo": False, "status": provisional},
+        "global_body/Mercury": {"incidence_angle_albedo": False, "status": provisional},
+    }, presets.ALBEDO_LAW
+    # The header prints the law itself, from the engine table, and its status.
+    laws = {"Moon": "Hayne 2017 A8, a=0.06 b=0.25 (incidence_angle_albedo false), status: "
+                    "decided (Hayne et al. 2017 fits).",
+            "Europa": f"constant 0.5 (incidence_angle_albedo false), status: {provisional}.",
+            "Mercury": f"Hayne A8 form, a=0.02 b=0 (incidence_angle_albedo false), status: "
+                       f"{provisional}."}
+    for body, law in laws.items():
+        header = presets.build("global_body", body=body).header
+        assert "\nAlbedo law: " + law in header, header
+    assert presets._law_text("Moon", True) == "Hapke directional-hemispheric"
     written = " Written so the review of the setup, and the config itself, show which law the run uses."
     identity = " Equal to the engine default, and written so the config does not depend on it."
     for body in IMPLEMENTED_BODIES:
@@ -567,8 +604,6 @@ def test_albedo_law_is_the_engine_default_on_every_body():
         reason = _reasons(setup)[key]
         assert reason.startswith("Engine default") and reason.endswith(written + identity), reason
         assert "pending" not in reason and "spin-up test" not in reason, reason
-        assert "Albedo law: engine default (incidence_angle_albedo false), status: decided." \
-            in setup.header, setup.header
         assert setup.issues == [], setup.issues
     moon = _reasons(presets.build("global_body", body="Moon"))[key]
     for words in ("Hayne et al. (2017) Eq. A8 law fitted to Diviner data", "a = 0.06, b = 0.25",
@@ -577,16 +612,25 @@ def test_albedo_law_is_the_engine_default_on_every_body():
         assert words in moon, (words, moon)
     europa = _reasons(presets.build("global_body", body="Europa"))[key]
     for words in ("constant albedo of 0.5", "no Hayne et al. (2017) coefficients for Europa",
-                  "apply the engine default on every body", "about 7 K colder at 60 deg noon",
+                  "Provisional: the engine default, awaiting confirmation",
+                  "about 7 K colder at 60 deg noon (radiative-equilibrium estimate)",
                   "not fitted to Europa data"):
         assert words in europa, (words, europa)
     assert "reproduces" not in europa, europa
     mercury = _reasons(presets.build("global_body", body="Mercury"))[key]
     for words in ("Hayne et al. (2017) Eq. A8 form", "a = 0.02, b = 0", "0.07 at normal incidence",
-                  "0.117 at 60 deg", "0.23 at grazing", "apply the engine default on every body",
+                  "0.117 at 60 deg", "0.23 at grazing",
+                  "about 7 K colder at 60 deg than a constant 0.07, a radiative-equilibrium "
+                  "estimate", "Provisional: the engine default, awaiting confirmation",
                   "no stated Mercury provenance"):
         assert words in mercury, (words, mercury)
     assert "reproduces" not in mercury, mercury
+    assert "Provisional" not in moon and "provisional" not in moon, moon
+    # Every "about 7 K" figure (an estimate, not a run) is labeled as one, for either law.
+    for body in ("Europa", "Mercury"):
+        for law in (True, False):
+            text = presets._ALBEDO_REASONS[body][law]
+            assert text.count("7 K") == text.count("radiative-equilibrium estimate"), text
     # A ladder measured with another law does not apply: refused, not warned.
     table = copy.deepcopy(PLACEHOLDER)
     table["global_body/Moon"]["incidence_angle_albedo"] = True
@@ -646,11 +690,12 @@ def test_spinup_refused_outside_the_measured_range():
     assert msg == (
         "A spin-up accuracy of 0.0039 K needs a measured error of at most 0.00195 K (2x "
         "margin), but the spin-up ladder of global_body/Moon was measured only from N=8 to 64 "
-        "orbits (0.9 to 0.002 K worst over 4 start dates), so criteria from 0.004 K up are "
+        "orbits, 0.90 to 0.0020 K worst over 4 start dates, so criteria from 0.0040 K up are "
         "offered. Lengths outside the measured ladder are not extrapolated."), msg
     assert presets.spinup_orbits("global_body", "Moon", 0.004) == (64.0, 0.002)
     _raises(lambda: presets.spinup_orbits("global_body", "Mercury", 0.039),
-            "N=2 to 4 orbits (0.4 to 0.02 K worst over 1 start date)", "from 0.04 K up")
+            "N=2 to 4 solar days (thermal.equilibration_orbits counts day/night cycles), 0.40 to "
+            "0.020 K worst over 1 start date", "from 0.040 K up")
     # Nothing calls the engine's spin-up predictor.
     source = (REPO_ROOT / "src/python/ptm/presets.py").read_text()
     assert "predict" not in source.replace("spin-up predictor", ""), "predictor referenced"
@@ -766,8 +811,27 @@ def test_shipped_ladders_are_the_measured_numbers():
             assert presets.spinup_orbits("global_body", body) == (n, err), body
             setup = presets.build("global_body", body=body)
             assert setup.config["thermal"]["equilibration_orbits"] == n and setup.issues == []
-        # The Europa plateau (N=256 0.041 K) bounds the criteria offered from below.
-        _raises(lambda: presets.spinup_orbits("global_body", "Europa", 0.08), "from 0.0815887 K up")
+        # The Europa plateau (N=256 0.041 K) bounds the criteria offered from below; the
+        # floor printed (rounded up) is accepted, and the step of unknown cause is stated.
+        note = ("The smallest criterion offered (0.082 K) rests on N=256, whose 0.041 K error is "
+                "a single step of unknown cause between N=256 and the N=512 reference; N=1024 "
+                "differs from N=512 by at most 7.6e-06 K.")
+        assert presets._k_up(2 * FROZEN["global_body/Europa"][2][-1][1]) == "0.082"
+        assert presets._k(FROZEN["global_body/Europa"][2][-1][1]) == "0.041"
+        msg = str(_raises(lambda: presets.spinup_orbits("global_body", "Europa", 0.08),
+                          "from 0.082 K up"))
+        assert msg.endswith("not extrapolated. " + note), msg
+        assert presets.spinup_orbits("global_body", "Europa", 0.082) == \
+            (256.0, 0.04079437255859375)
+        europa = _reasons(presets.build("global_body", body="Europa"))
+        assert note in europa["thermal.equilibration_orbits"], europa
+        moon = _reasons(presets.build("global_body", body="Moon"))
+        assert "unknown cause" not in moon["thermal.equilibration_orbits"]
+        # Shipped default reasons at 2 significant figures.
+        assert "N=16 measured 0.19 K worst over 4 start dates" in \
+            moon["thermal.equilibration_orbits"]
+        assert "N=128 measured 0.050 K worst over 3 start dates" in \
+            europa["thermal.equilibration_orbits"]
 
 
 # Moon level 3, start 2026-04-05 alone (one date of the measured ladder): N=8 is worse than N=4.
@@ -801,52 +865,144 @@ def test_shortest_n_stays_settled_at_every_longer_n():
                 "the error grows from 0.55481 K to 0.724937 K at N=8")
 
 
-def test_resolution_check_quoted_in_the_warning():
-    """The Moon's level-5 check makes the finer-mesh warning concrete; it never sets N."""
+def test_resolution_check_sets_a_lower_bound_at_its_level():
+    """At or above a check's level N = max(ladder N, check N), a lower bound; else unmeasured."""
     with _ladders(SHIPPED):
         five = presets.build("global_body", body="Moon", choices={"resolution": 5})
-        assert five.config["thermal"]["equilibration_orbits"] == 16.0
+        assert five.config["thermal"]["equilibration_orbits"] == 32.0
         issues = _issues(five, "mesh.resolution")
         assert len(issues) == 1, five.issues
         assert issues[0].message == (
-            "The spin-up length (16 orbits) was measured on icosphere level 3, whose faces "
+            "The spin-up length, 16 orbits, was measured on icosphere level 3, whose faces "
             "nearest the poles are at 85.1° latitude. At level 5 they reach 88.8°, where the "
             "ground stays colder and settles more slowly, so polar temperatures may not have "
             "settled. At level 5 the spin-up was measured at 1 start date only "
             "(2026-06-30T15:43:12; reference N=64; N=128 differs from it by at most 0.0004 K): "
-            "N=16 0.48 K, N=32 0.017 K, so the 0.5 K criterion needed 32 orbits there."), issues[0]
+            "N=16 0.48 K, N=32 0.017 K, so the 0.5 K criterion needs at least 32 orbits there, "
+            "a lower bound from 1 start date. N=32 is written."), issues[0]
         assert issues[0].action == (
             "Before using results poleward of 85°, run again with thermal.equilibration_orbits "
-            "= 32 and check that polar temperatures change by less than 0.5 K."), issues[0]
-        six = _issues(presets.build("global_body", body="Moon", choices={"resolution": 6}),
-                      "mesh.resolution")[0]
-        assert six.message.endswith("needed 32 orbits there. Level 6 is not measured."), six
-        four = _issues(presets.build("global_body", body="Moon", choices={"resolution": 4}),
-                       "mesh.resolution")[0]
-        assert "At level 5 the spin-up was measured" in four.message
-        assert "is not measured" not in four.message, four
-        tight = _issues(presets.build("global_body", body="Moon",
-                                      choices={"resolution": 5, "spinup_accuracy_K": 0.01}),
-                        "mesh.resolution")[0]
-        assert "so no measured length met the 0.01 K criterion there." in tight.message, tight
-        assert tight.action.endswith("= 128 and check that polar temperatures change by less "
-                                     "than 0.01 K."), tight
-        loose = _issues(presets.build("global_body", body="Moon",
-                                      choices={"resolution": 5, "spinup_accuracy_K": 1.0}),
-                        "mesh.resolution")[0]
-        assert "so the 1 K criterion needed 16 orbits there." in loose.message, loose
+            "= 64 and check that polar temperatures change by less than 0.5 K."), issues[0]
+        reason = _reasons(five)["thermal.equilibration_orbits"]
+        assert reason.startswith(
+            "0.5 K requested; N=32, the larger of N=16 from the ladder (0.19 K worst over 4 "
+            "start dates, 2x margin) and N=32 from the level-5 check, a lower bound from 1 "
+            "start date. "), reason
+        assert "so the 0.5 K criterion needs at least 32 orbits there, a lower bound from 1 " \
+            "start date." in reason, reason
+        assert ("Spin-up accuracy criterion 0.5 K (per-face maximum surface temperature error): "
+                "32 orbits, a lower bound from 1 start date at level 5 (measured 0.017 K there; "
+                "the level-3 ladder gives N=16).\n") in five.header, five.header
+        # Level 6: the level-5 check still binds, and level 6 itself is not measured.
+        six = presets.build("global_body", body="Moon", choices={"resolution": 6})
+        assert six.config["thermal"]["equilibration_orbits"] == 32.0
+        message = _issues(six, "mesh.resolution")[0].message
+        assert message.endswith("N=32 is written. Level 6 is not measured."), message
+        # Level 4: below the check, so the ladder's N, and the warning says so.
+        four = presets.build("global_body", body="Moon", choices={"resolution": 4})
+        assert four.config["thermal"]["equilibration_orbits"] == 16.0
+        issue = _issues(four, "mesh.resolution")[0]
+        assert "so the 0.5 K criterion needed 32 orbits there. Level 4 is not measured." in \
+            issue.message and issue.message.endswith("Level 4 is not measured."), issue
+        assert "is written" not in issue.message and "= 32 and" in issue.action, issue
+        assert "level-5 check" not in _reasons(four)["thermal.equilibration_orbits"]
+        # A criterion the check cannot meet is refused at or above its level, not guessed.
+        msg = str(_raises(lambda: presets.build("global_body", body="Moon",
+                                                choices={"resolution": 5,
+                                                         "spinup_accuracy_K": 0.01})))
+        assert msg == (
+            "At icosphere level 5, a spin-up accuracy of 0.01 K needs a measured error of at "
+            "most 0.005 K (2x margin) at level 5 too, but the spin-up there was measured only "
+            "from N=16 to 32 orbits, 0.48 to 0.017 K worst over 1 start date, so at this level "
+            "criteria from 0.035 K up are offered. Lengths outside the measured ladder are not "
+            "extrapolated."), msg
+        # The floor printed is accepted (the ladder alone needs N=64 there: N=32 0.019 K).
+        assert presets.build("global_body", body="Moon", choices={
+            "resolution": 5, "spinup_accuracy_K": 0.035}).config["thermal"][
+                "equilibration_orbits"] == 64.0
+        tight = presets.build("global_body", body="Moon",
+                              choices={"resolution": 4, "spinup_accuracy_K": 0.01})
+        assert tight.config["thermal"]["equilibration_orbits"] == 64.0
+        issue = _issues(tight, "mesh.resolution")[0]
+        assert "so no measured length met the 0.01 K criterion there. Level 4 is not measured." \
+            in issue.message, issue
+        assert issue.action.endswith("= 128 and check that polar temperatures change by less "
+                                     "than 0.01 K."), issue
+        # A loose criterion the ladder's N already meets at the check: nothing lengthened.
+        loose = presets.build("global_body", body="Moon",
+                              choices={"resolution": 5, "spinup_accuracy_K": 1.0})
+        assert loose.config["thermal"]["equilibration_orbits"] == 16.0
+        issue = _issues(loose, "mesh.resolution")[0]
+        assert issue.message.endswith("so the 1 K criterion needs at least 16 orbits there, a "
+                                      "lower bound from 1 start date."), issue
+        assert _reasons(loose)["thermal.equilibration_orbits"].startswith(
+            "1 K requested; N=16 measured 0.19 K worst over 4 start dates (2x margin). ")
         assert presets.build("global_body", body="Moon", choices={"resolution": 3}).issues == []
         assert presets.build("global_body", body="Europa", choices={"resolution": 5}).issues
-    # A check needing more than twice the chosen N lengthens the recheck at or above its level.
+    # A check needing more than twice the ladder's N: written at or above its level only.
     table = copy.deepcopy(SHIPPED)
     table["global_body/Moon"]["resolution_checks"][0]["ladder"] = [
         {"N": 16, "worst_max_K": 0.9}, {"N": 64, "worst_max_K": 0.01}]
     with _ladders(table):
-        for level, n in ((5, "64"), (6, "64"), (4, "32")):
-            action = _issues(presets.build("global_body", body="Moon",
-                                           choices={"resolution": level}),
-                             "mesh.resolution")[0].action
-            assert f"thermal.equilibration_orbits = {n} and" in action, (level, action)
+        for level, n, again in ((5, 64.0, "128"), (6, 64.0, "128"), (4, 16.0, "32")):
+            setup = presets.build("global_body", body="Moon", choices={"resolution": level})
+            assert setup.config["thermal"]["equilibration_orbits"] == n, (level, setup.config)
+            action = _issues(setup, "mesh.resolution")[0].action
+            assert f"thermal.equilibration_orbits = {again} and" in action, (level, action)
+
+
+def test_spinup_length_unit_per_body():
+    """Mercury's length is N solar days (day/night cycles), the Moon's and Europa's N orbits."""
+    unit = "solar days (thermal.equilibration_orbits counts day/night cycles)"
+    assert presets._SYNCHRONOUS == ("Moon", "Europa")
+    assert presets._length_text("Mercury", 4.0) == f"4 {unit}"
+    assert presets._length_text("Mercury", 1.0) == \
+        "1 solar day (thermal.equilibration_orbits counts day/night cycles)"
+    assert presets._length_text("Moon", 16.0) == "16 orbits"
+    assert presets._length_text("Europa", 1.0) == "1 orbit"
+    with _ladders(SHIPPED):
+        mercury = presets.build("global_body", body="Mercury")
+        assert (f"(per-face maximum surface temperature error): 4 {unit}, measured 0.018 K worst "
+                f"over 2 start dates.\n") in mercury.header, mercury.header
+        finer = presets.build("global_body", body="Mercury", choices={"resolution": 4})
+        message = _issues(finer, "mesh.resolution")[0].message
+        assert message.startswith(f"The spin-up length, 4 {unit}, was measured on icosphere "
+                                  "level 3"), message
+        msg = str(_raises(lambda: presets.spinup_orbits("global_body", "Mercury", 1e-5)))
+        assert f"measured only from N=1 to 16 {unit}, 1.9 to 1.5e-05 K worst over 2 start " \
+            "dates, so criteria from 3.1e-05 K up are offered" in msg, msg
+        # Nowhere does Mercury's text call its spin-up orbits (only the key name has the word).
+        for text in (mercury.header, message, msg,
+                     _reasons(mercury)["thermal.equilibration_orbits"]):
+            assert "orbit" not in text.replace("equilibration_orbits", ""), text
+        assert "16 orbits, measured 0.19 K" in presets.build("global_body", body="Moon").header
+        assert "128 orbits, measured 0.050 K" in \
+            presets.build("global_body", body="Europa").header
+    for body in IMPLEMENTED_BODIES:
+        if body not in presets._SYNCHRONOUS:
+            assert presets._length_text(body, 2.0) == f"2 {unit}", body
+
+
+def test_errors_two_significant_figures_and_scope():
+    """Errors print to 2 significant figures; the lowest criterion offered rounds up; scope said."""
+    assert [presets._k(x) for x in (2.4025917053222656, 0.049816131591796875, 0.9,
+                                    1.52587890625e-05, 0.00041961669921875)] == \
+        ["2.4", "0.050", "0.90", "1.5e-05", "0.00042"]
+    assert [presets._k_up(x) for x in (0.0340271, 0.004, 3.0517578125e-05, 0.0815887)] == \
+        ["0.035", "0.0040", "3.1e-05", "0.082"]
+    scope = ("Surface temperature only; deeper temperatures settle more slowly (not measured); "
+             "this is spin-up error, not model accuracy.")
+    for setup in _all_setups():
+        assert "\n" + scope + "\n" in setup.header, setup.header
+        assert _reasons(setup)["thermal.equilibration_orbits"].endswith(scope), setup.body
+    # A criterion looser than the shortest rung's error says that rung is the shortest measured.
+    loose = _reasons(presets.build("global_body", body="Moon",
+                                   choices={"spinup_accuracy_K": 1e6}))
+    assert " N=8 is the shortest measured." in loose["thermal.equilibration_orbits"], loose
+    with _ladders(SHIPPED):
+        loose = _reasons(presets.build("global_body", body="Mercury",
+                                       choices={"spinup_accuracy_K": 4.0}))
+        assert " N=1 is the shortest measured." in loose["thermal.equilibration_orbits"]
 
 
 def test_resolution_checks_checked():
@@ -934,16 +1090,18 @@ def test_resolution_above_tested_warned():
     issues = _issues(moon, "mesh.resolution")
     assert len(issues) == 1 and issues[0].severity == "warning", moon.issues
     assert issues[0].message == (
-        "The spin-up length (32 orbits) was measured on icosphere level 3, whose faces nearest "
+        "The spin-up length, 32 orbits, was measured on icosphere level 3, whose faces nearest "
         "the poles are at 85.1° latitude. At level 4 they reach 87.5°, where the ground stays "
-        "colder and settles more slowly, so polar temperatures may not have settled."), issues[0]
+        "colder and settles more slowly, so polar temperatures may not have settled. Level 4 "
+        "is not measured."), issues[0]
     assert issues[0].action == (
         "Before using results poleward of 85°, run again with thermal.equilibration_orbits = 64 "
         "and check that polar temperatures change by less than 0.5 K."), issues[0]
     europa = presets.build("global_body", body="Europa", choices={"resolution": 5})
     issues = _issues(europa, "mesh.resolution")
     assert len(issues) == 1, europa.issues
-    assert "(128 orbits) was measured on icosphere level 4" in issues[0].message
+    assert "length, 128 orbits, was measured on icosphere level 4" in issues[0].message
+    assert issues[0].message.endswith(" Level 5 is not measured."), issues[0]
     assert "at 87.5° latitude. At level 5 they reach 88.8°" in issues[0].message
     assert "poleward of 88°" in issues[0].action and "= 256 " in issues[0].action
     # The tested level is the ladder's: a default level above it warns too.
@@ -1007,9 +1165,10 @@ def test_europa_start_date_warned():
 def test_cadence_resolution_and_window_text():
     """Europa's eclipse note; no laptop claim; the nits on day, article, eclipse year and map."""
     key = "simulation.timesteps"
-    eclipse = ("The 2.5 h Jupiter eclipse each orbit is sampled by about three frames; for "
+    eclipse = ("The 2.6 h Jupiter eclipse each orbit is sampled by about three frames; for "
                "eclipse cooling use 1-minute steps (examples/quickstart_europa_eclipse.yaml).")
-    assert (REPO_ROOT / "examples/quickstart_europa_eclipse.yaml").is_file()
+    example = (REPO_ROOT / "examples/quickstart_europa_eclipse.yaml").read_text()
+    assert "The eclipse lasts 2.6 hours" in example
     europa = presets.build("global_body", body="Europa")
     assert _reasons(europa)[key].endswith(eclipse), _reasons(europa)[key]
     custom = presets.build("global_body", body="Europa", window="custom",
@@ -1050,7 +1209,9 @@ TESTS = [
     test_shipped_table,
     test_shipped_ladders_are_the_measured_numbers,
     test_shortest_n_stays_settled_at_every_longer_n,
-    test_resolution_check_quoted_in_the_warning,
+    test_resolution_check_sets_a_lower_bound_at_its_level,
+    test_spinup_length_unit_per_body,
+    test_errors_two_significant_figures_and_scope,
     test_resolution_checks_checked,
     test_resolution_above_tested_warned,
     test_europa_start_date_warned,
@@ -1070,9 +1231,9 @@ def main():
     """Run every test, print a tally, and return 1 if any fails, else 0."""
     failures = 0
     for test in TESTS:
+        setup_function(test)
         try:
-            with _ladders(PLACEHOLDER):
-                test()
+            test()
         except AssertionError as exc:
             failures += 1
             print(f"FAIL {test.__name__}\n     {exc}")
@@ -1081,6 +1242,8 @@ def main():
             print(f"ERROR {test.__name__}: {type(exc).__name__}: {exc}")
         else:
             print(f"PASS {test.__name__}")
+        finally:
+            teardown_function(test)
     print(f"\n[test_presets] {len(TESTS) - failures}/{len(TESTS)} passed")
     print("[test_presets] " + ("FAIL" if failures else "PASS"))
     return 1 if failures else 0

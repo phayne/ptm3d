@@ -26,8 +26,11 @@ output frames and the start dates in ``dates``.
 
 ``resolution_checks`` (optional) holds ladders measured at a finer level than
 the row's, in the same format without ``resolution_checks``. They may cover
-fewer start dates than the row, so they never set the spin-up length; a setup
-finer than the row's level is warned, and the warning quotes them.
+fewer start dates than the row, and one date whose error exceeds the bar
+proves a length too short, so the length a check needs is a lower bound: at
+or above a check's level the setup writes the larger of the row's length and
+the check's. A setup finer than the row's level is warned, and the warning
+quotes the checks.
 """
 
 from __future__ import annotations
