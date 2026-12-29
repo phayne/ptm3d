@@ -962,6 +962,7 @@ class Setup:
         issues = self.check(cfg) + own
         if warned:
             gpu = [k for k in warned if k.endswith(".use_gpu")]
+            albedo = [k for k in warned if k in _ALBEDO_KEYS]
             issues.append(config.Issue(
                 ", ".join(warned), "warning",
                 f"Not checked: {len(warned)} Advanced edit(s) can change the temperatures: "
@@ -969,6 +970,9 @@ class Setup:
                 f"accuracy criterion, were measured without them"
                 + (f"; the spin-up ladders were measured on the CPU, and {', '.join(gpu)} "
                    f"runs the GPU solver" if gpu else "")
+                + (f"; {', '.join(albedo)} changes the albedo law the ladders were measured "
+                   f"with, which changes surface temperatures and how long they take to settle"
+                   if albedo else "")
                 + ". The config's header says NOT TESTED.",
                 "Check the spin-up for these edits (a run with a longer spin-up should not "
                 "differ by more than the criterion), or undo them."))

@@ -439,8 +439,11 @@ def test_header_never_claims_tested_after_a_tested_edit():
         assert reason.startswith("NOT TESTED"), reason
         albedo = [line for line in part if line.startswith("Albedo")]
         assert len(albedo) == 1, part
+        note = [i for i in edited.issues if "not checked" in i.message.lower()]
+        assert len(note) == 1, edited.issues
         if any(k in presets._ALBEDO_KEYS for k in edits):                            # noqa: SLF001
             assert "NOT TESTED" in albedo[0] and all(k in albedo[0] for k in edits), albedo
+            assert "changes the albedo law" in note[0].message, note[0].message
             assert not albedo[0].startswith("Albedo law:"), albedo
         else:
             assert albedo[0] in _preset_part(setup.header), "an albedo line not edited stays"
