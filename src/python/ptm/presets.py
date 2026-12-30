@@ -1014,8 +1014,10 @@ class Setup:
 
         With an edit that can change the temperatures (``warned``), the
         spin-up line says the length is the preset's and NOT TESTED for this
-        config, and the criterion does not apply; the lines on what the
-        length was measured over and what it covers are dropped; a lead-in
+        config, and the criterion does not apply; the icosphere level line
+        (tested over the whole column, or not) says NOT TESTED for this
+        config; the lines on what the length was measured over and what it
+        covers are dropped; a lead-in
         line says its settling is NOT TESTED; and any other line that claims
         a measurement is withdrawn. An edit of an albedo key
         (:data:`_ALBEDO_KEYS`) rewrites the albedo line. A line that names
@@ -1032,6 +1034,7 @@ class Setup:
         for line in lines[1:]:
             law = _HEADER_ALBEDO.match(line)
             lead = _HEADER_LEAD_IN.match(line)
+            level = _HEADER_LEVEL.match(line)
             named = [k for k in applied if k in line or f"({k.rsplit('.', 1)[-1]} " in line]
             if line.startswith(_HEADER_SPINUP):
                 out.append(f"Spin-up: {length} from the preset, {_NOT_TESTED} for this config "
@@ -1039,6 +1042,10 @@ class Setup:
                            f"does not apply to this run.")
             elif line.startswith(_HEADER_COVERAGE) or line == _SPINUP_SCOPE:
                 continue
+            elif level:
+                out.append(f"Icosphere level {level.group('level')}: {_NOT_TESTED} for this "
+                           f"config (Advanced edits: {edited}); the preset's spin-up was "
+                           f"measured for its own config only.")
             elif law and albedo:
                 shown = ", ".join(f"{k}: {config._scalar(applied[k])}" for k in albedo)
                 out.append(f"Albedo: edited in the Advanced editor ({shown}), {_NOT_TESTED}: the "
@@ -2129,6 +2136,7 @@ _NOT_TESTED = "NOT TESTED"
 # Header lines of a preset, as build() and a model type's builder write them.
 _HEADER_SPINUP = "Spin-up accuracy criterion "
 _HEADER_COVERAGE = "Spin-up length measured over "
+_HEADER_LEVEL = re.compile(r"^Icosphere level (?P<level>\d+): ")
 _HEADER_ALBEDO = re.compile(r"^Albedo law: (?P<law>.*), status: .*$")
 _HEADER_LEAD_IN = re.compile(r"^The run starts (?P<days>\S+) days before your window so the "
                              r"spin-up settles into the output step; (?P<rest>.*)$")

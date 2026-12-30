@@ -447,6 +447,11 @@ def test_header_never_claims_tested_after_a_tested_edit():
         assert reason.startswith("NOT TESTED"), reason
         albedo = [line for line in part if line.startswith("Albedo")]
         assert len(albedo) == 1, part
+        # The level line ("tested ... over the whole column") is rewritten NOT TESTED
+        level = [line for line in part if line.startswith("Icosphere level")]
+        assert level == [f"Icosphere level {LEVEL}: NOT TESTED for this config (Advanced edits: "
+                         f"{', '.join(warned)}); the preset's spin-up was measured for its own "
+                         f"config only."], (edits, level)
         note = [i for i in edited.issues if "not checked" in i.message.lower()]
         assert len(note) == 1, edited.issues
         if any(k in presets._ALBEDO_KEYS for k in edits):                            # noqa: SLF001
@@ -455,6 +460,19 @@ def test_header_never_claims_tested_after_a_tested_edit():
             assert not albedo[0].startswith("Albedo law:"), albedo
         else:
             assert albedo[0] in _preset_part(setup.header), "an albedo line not edited stays"
+    # A level the preset itself marks NOT TESTED, and a tested level: rewritten the same way
+    for level in (LEVEL - 1, LEVEL + 1):
+        own = presets.build(MT.id, body=BODY, window="diurnal", choices={"resolution": level})
+        lines = own.header.splitlines()
+        assert any(line.startswith(f"Icosphere level {level}: ") for line in lines), lines
+        edited = own.with_edits({"thermophysical.emissivity_override": 0.9})
+        part = _preset_part(edited.header)
+        assert not _claims(edited.header), _claims(edited.header)
+        assert [line for line in part if line.startswith("Icosphere level")] == [
+            f"Icosphere level {level}: NOT TESTED for this config (Advanced edits: "
+            f"thermophysical.emissivity_override); the preset's spin-up was measured for its own "
+            f"config only."], part
+        assert not [line for line in part if "withdrawn" in line], part
     # An edit that cannot change temperatures leaves the preset's statements as they are
     out_only = setup.with_edits({"output.write_raw_stats": True})
     assert _preset_part(out_only.header) == setup.header.splitlines()
