@@ -253,31 +253,32 @@ def test_raise_only_keys():
         assert state.editable and state.minimum == default, state
         refused(setup, {key: default - 1}, "may be raised, never lowered")
         assert setup.with_edits({key: default + 1}).edits == {key: default + 1}
-        # Written by the preset (as a terrain setup does): the floor is that value
+        # Written by the preset (as a setup planning a view-factor build would): the floor
+        # is that value
         written = default * 20
         cfg = dataclasses.replace(setup).config
         cfg = {s: dict(v) for s, v in cfg.items()}
         cfg.setdefault("radiation", {})["max_neighbors"] = written
         changed = sorted(list(setup.changed) + [(key, written, "preset", "planted reason")],
                          key=lambda row: list(SPECS).index(row[0]))
-        terrain = dataclasses.replace(setup, config=cfg, changed=changed)
-        state = next(s for s in terrain.key_states() if s.key == key)
+        capped = dataclasses.replace(setup, config=cfg, changed=changed)
+        state = next(s for s in capped.key_states() if s.key == key)
         assert state.editable and state.minimum == written and state.preset_value == written
-        message = refused(terrain, {key: written - 1}, "may be raised, never lowered")
+        message = refused(capped, {key: written - 1}, "may be raised, never lowered")
         assert "planted reason" in message and repr(written) in message
-        refused(terrain, {key: str(written - 1)}, "never lowered", text=True)
-        assert terrain.with_edits({key: written}) is terrain
-        raised = terrain.with_edits({key: written + 1})
+        refused(capped, {key: str(written - 1)}, "never lowered", text=True)
+        assert capped.with_edits({key: written}) is capped
+        raised = capped.with_edits({key: written + 1})
         assert raised.config["radiation"]["max_neighbors"] == written + 1
         assert not [i for i in raised.issues if i.severity == "error"], raised.issues
         # Setup.check flags a lowered or removed value in a config edited by hand
         lowered = {s: dict(v) for s, v in cfg.items()}
         lowered["radiation"]["max_neighbors"] = written - 1
         assert any(i.key == key and i.severity == "error" and "never lowered" in i.message
-                   for i in terrain.check(lowered))
+                   for i in capped.check(lowered))
         del lowered["radiation"]["max_neighbors"]
-        assert any(i.key == key and "left out" in i.message for i in terrain.check(lowered))
-        assert not [i for i in terrain.check(cfg) if i.severity == "error"]
+        assert any(i.key == key and "left out" in i.message for i in capped.check(lowered))
+        assert not [i for i in capped.check(cfg) if i.severity == "error"]
     finally:
         config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = saved
     # The same rule for a raise-only key that is not a view-factor key
@@ -446,6 +447,11 @@ def test_header_never_claims_tested_after_a_tested_edit():
         assert reason.startswith("NOT TESTED"), reason
         albedo = [line for line in part if line.startswith("Albedo")]
         assert len(albedo) == 1, part
+        # The level line ("tested ... over the whole column") is rewritten NOT TESTED
+        level = [line for line in part if line.startswith("Icosphere level")]
+        assert level == [f"Icosphere level {LEVEL}: NOT TESTED for this config (Advanced edits: "
+                         f"{', '.join(warned)}); the preset's spin-up was measured for its own "
+                         f"config only."], (edits, level)
         note = [i for i in edited.issues if "not checked" in i.message.lower()]
         assert len(note) == 1, edited.issues
         if any(k in presets._ALBEDO_KEYS for k in edits):                            # noqa: SLF001
@@ -454,6 +460,19 @@ def test_header_never_claims_tested_after_a_tested_edit():
             assert not albedo[0].startswith("Albedo law:"), albedo
         else:
             assert albedo[0] in _preset_part(setup.header), "an albedo line not edited stays"
+    # A level the preset itself marks NOT TESTED, and a tested level: rewritten the same way
+    for level in (LEVEL - 1, LEVEL + 1):
+        own = presets.build(MT.id, body=BODY, window="diurnal", choices={"resolution": level})
+        lines = own.header.splitlines()
+        assert any(line.startswith(f"Icosphere level {level}: ") for line in lines), lines
+        edited = own.with_edits({"thermophysical.emissivity_override": 0.9})
+        part = _preset_part(edited.header)
+        assert not _claims(edited.header), _claims(edited.header)
+        assert [line for line in part if line.startswith("Icosphere level")] == [
+            f"Icosphere level {level}: NOT TESTED for this config (Advanced edits: "
+            f"thermophysical.emissivity_override); the preset's spin-up was measured for its own "
+            f"config only."], part
+        assert not [line for line in part if "withdrawn" in line], part
     # An edit that cannot change temperatures leaves the preset's statements as they are
     out_only = setup.with_edits({"output.write_raw_stats": True})
     assert _preset_part(out_only.header) == setup.header.splitlines()
@@ -462,7 +481,7 @@ def test_header_never_claims_tested_after_a_tested_edit():
 
 
 def test_header_safety_net_and_lead_in_line():
-    """A header line of a model type (terrain's lead-in) is rewritten or withdrawn, never kept."""
+    """A header line of a model type (a lead-in line) is rewritten or withdrawn, never kept."""
     setup = base()
     lead = ("The run starts 6.0 days before your window so the spin-up settles into the output "
             "step; those 6.0 days are computed but not delivered (shown only on request).")
@@ -517,7 +536,9 @@ def test_form_lock_bypasses_refused():
     for key in ("mesh.import_file", "mesh.use_topographic", "mesh.topo_directory",
                 "mesh.latitude_override", "mesh.longitude_override", "mesh.scale_factor",
                 "mesh.occluder_file"):
-        refused(setup, {key: a_value_other_than_default(key)}, "the mesh is chosen")
+        message = refused(setup, {key: a_value_other_than_default(key)},
+                          "the mesh is the icosphere level chosen in the setup form")
+        assert "terrain" not in message, message
 
 
 def test_radiation_and_view_factors_are_the_model_types():
@@ -640,14 +661,14 @@ def test_hex_refused_for_float_keys():
 
 
 def test_max_neighbors_lock_text():
-    """F11: without a setup that raises it, max_neighbors says so."""
+    """F11: no setup offered raises max_neighbors, and its lock text names no terrain setup."""
     key = "radiation.max_neighbors"
     saved = config.VF_KEYS_ALLOWED_ABOVE_DEFAULT
     config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = ()
     try:
         state = next(s for s in base().key_states() if s.key == key)
-        assert not state.editable and "raised by the terrain setup; not editable here" in \
-            state.locked, state
+        assert not state.editable and state.locked.startswith("not editable in setup ("), state
+        assert "terrain" not in state.locked, state
     finally:
         config.VF_KEYS_ALLOWED_ABOVE_DEFAULT = saved
 
