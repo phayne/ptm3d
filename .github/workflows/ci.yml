@@ -217,6 +217,12 @@ jobs:
       - name: Config checks and YAML writer (ptm.config)
         run: python3 src/python/tests/test_config.py
 
+      - name: Standard model setups (ptm.presets)
+        run: python3 src/python/tests/test_presets.py
+
+      - name: Advanced edits of a setup (ptm.presets.Setup.with_edits)
+        run: python3 src/python/tests/test_presets_edits.py
+
       # Figures and movies of synthetic runs on an Agg canvas: the files, the
       # provenance records, map coverage, and the refusals. The movie checks
       # need the export extra (imageio-ffmpeg).
@@ -307,6 +313,14 @@ jobs:
       # results, alerts, the event stream, and no stop without the token.
       - name: Workbench monitor (workbench/ptm_workbench/monitor)
         run: python3 workbench/tests/test_monitor.py
+
+      # The workbench's New-model page over loopback HTTP, with a fake engine: the
+      # review equals ptm.presets, ptm.jobs.plan and ptm.estimate for the same
+      # choices, its script writes the same config bytes, a run launches the
+      # reviewed config only (SHA-256, error issues, --allow-run), and the page
+      # holds no engine key or preset value of its own.
+      - name: Workbench New-model page (workbench/ptm_workbench/newmodel)
+        run: python3 workbench/tests/test_newmodel.py
 
       # Discovery and the run preflight: the report names the right fetch command for each
       # missing kernel set (the Europa kernel and the Moon kernels need different ones).

@@ -11,6 +11,14 @@ token in ``X-PTM-Token`` on every ``/api/`` request, foreign ``Host`` and
     GET  /api/monitor/command/<id>       the shell command that reproduces a job
     POST /api/monitor/stop               {"job": <id>, "confirm": <job name>}: stop at the
                                          next boundary; only with --allow-stop
+    GET  /new                            the New-model page
+    GET  /api/schema                     every engine config key (ptm.config.schema)
+    GET  /api/presets                    model types, bodies, windows and defaults (ptm.presets)
+    POST /api/setup/build                choices and Advanced edits -> the review: config text,
+                                         changed keys, every key's state, issues, plan, estimate,
+                                         script (ptm_workbench.newmodel)
+    POST /api/setup/submit               write the reviewed config and launch it as a job; only
+                                         with --allow-run, and only for the SHA-256 reviewed
 
 The event stream is read by the page with ``fetch``, so that the token
 travels in the header as for every other request (``EventSource`` cannot
@@ -29,6 +37,7 @@ from typing import Optional
 from urllib.parse import unquote, urlsplit
 
 from ..library import Library
+from ..newmodel import NewModel, SetupError
 from ..server import _SECURITY_HEADERS, Handler, HTTPError, WorkbenchServer
 from .state import Monitor, MonitorError
 
@@ -39,6 +48,9 @@ MAX_STREAMS = 8
 
 #: Largest stop request body [bytes].
 MAX_BODY = 4096
+
+#: Largest setup request body [bytes].
+MAX_SETUP_BODY = 16384
 
 #: Time between keep-alive comments on an event stream [s].
 KEEPALIVE_S = 15.0
@@ -60,13 +72,18 @@ class MonitorServer(WorkbenchServer):
     token : str, optional
     interval_s : float, optional
         Time between snapshots on an event stream [s]. Default 2.
+    newmodel : NewModel, optional
+        Setups and launches of the New-model page. Default one for the
+        monitor's root that reviews only (no engine given, no run).
     """
 
     def __init__(self, library: Library, monitor: Monitor, port: int = 0,
-                 token: Optional[str] = None, interval_s: float = 2.0):
+                 token: Optional[str] = None, interval_s: float = 2.0,
+                 newmodel: Optional[NewModel] = None):
         super().__init__(library, port=port, token=token)
         self.RequestHandlerClass = MonitorHandler
         self.monitor = monitor
+        self.newmodel = newmodel if newmodel is not None else NewModel(monitor.root)
         self.interval_s = float(interval_s)
         self.closing = threading.Event()
         self._streams = 0
@@ -114,10 +131,16 @@ class MonitorHandler(Handler):
     def _static(self, path: str) -> None:
         if path in ("/monitor", "/monitor/"):
             path = "/static/monitor.html"
+        elif path in ("/new", "/new/"):
+            path = "/static/newmodel.html"
         return super()._static(path)
 
     def _dispatch(self) -> None:
         path = unquote(urlsplit(self.path).path)
+        if path in ("/api/schema", "/api/presets"):
+            self._check_access(api=True)
+            newmodel = self.server.newmodel
+            return self._json(newmodel.schema() if path == "/api/schema" else newmodel.presets())
         if not path.startswith("/api/monitor"):
             return super()._dispatch()
         self._check_access(api=True)
@@ -177,7 +200,10 @@ class MonitorHandler(Handler):
     # --- the stop action --------------------------------------------------------
 
     def do_POST(self) -> None:  # noqa: N802
-        if urlsplit(self.path).path != "/api/monitor/stop":
+        path = urlsplit(self.path).path
+        if path in ("/api/setup/build", "/api/setup/submit"):
+            return self._setup_post(path.rsplit("/", 1)[1])
+        if path != "/api/monitor/stop":
             return super().do_POST()       # the workbench's own rule for any other POST
         # The body is read only for the stop endpoint, so the connection carries no other request
         self.close_connection = True
@@ -214,3 +240,30 @@ class MonitorHandler(Handler):
         result = self.server.monitor.stop(body["job"], body.get("confirm"))
         self.server.invalidate()
         self._json(result)
+
+    # --- the New-model page -----------------------------------------------------
+
+    def _setup_post(self, action: str) -> None:
+        """Review a setup, or write and launch a reviewed one (ptm_workbench.newmodel)."""
+        # A request refused before its body is read leaves the body unread, so the
+        # connection carries no other request (as for the stop endpoint)
+        self.close_connection = True
+        self._started = False
+        try:
+            self._check_access(api=True)
+            body = self._read_json(MAX_SETUP_BODY, "A setup request")
+            newmodel = self.server.newmodel
+            if action == "build":
+                return self._json(newmodel.review(body))
+            result = newmodel.submit(body)
+            self.server.invalidate()
+            self._json(result, 202)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:                                       # noqa: BLE001
+            if self._started:
+                return              # the reply is out: no second one on this connection
+            if isinstance(exc, (HTTPError, SetupError)):
+                self._error(exc.status, exc.message)
+            else:
+                self._error(500, f"{type(exc).__name__}: {exc}")

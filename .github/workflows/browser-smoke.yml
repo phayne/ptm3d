@@ -1,0 +1,64 @@
+# Browser smoke test of the workbench's New-model page, in headless Chrome on ubuntu.
+#
+# workbench/tests/browser/smoke_newmodel.py starts the workbench server on 127.0.0.1 with its
+# token and --allow-run, and drives the page over the DevTools protocol (standard library
+# only): setup -> review (YAML, keys written, command, spin-up reason, wall-time text) -> one
+# Advanced edit -> Run with the fake engine of src/python/tests/test_jobs.py -> DONE -> the
+# monitor -> the Run page, with no console error.
+#
+# NON-BLOCKING for now. This job is in its own workflow, not in ci.yml, because the `ci gate`
+# job (scripts/ci_gate.py) reads ci.yml and fails when a job there is missing from its
+# `needs` or sets any continue-on-error other than the macOS one. Main's branch rule requires
+# only `ci gate`, so nothing requires this job, and continue-on-error keeps a failure here
+# from failing this workflow's run. To make it required: move the job into ci.yml, delete
+# its continue-on-error line, and add it to the ci-gate job's `needs`.
+
+name: browser smoke
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+# As in ci.yml: a new push to a PR cancels that PR's superseded run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  newmodel-page:
+    name: ubuntu New-model page in headless Chrome (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # The server imports ptm (numpy, PyYAML, matplotlib); the browser is the runner's Chrome.
+      - name: Install the package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Browser
+        run: |
+          command -v google-chrome
+          google-chrome --version
+
+      # --no-sandbox: the runner's kernel may refuse the browser's user-namespace sandbox;
+      # the only page loaded is the workbench on 127.0.0.1.
+      - name: New-model page, fake engine (workbench/tests/browser/smoke_newmodel.py)
+        run: >-
+          python3 workbench/tests/browser/smoke_newmodel.py
+          --chrome "$(command -v google-chrome)" --no-sandbox --out browser-smoke
