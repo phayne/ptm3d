@@ -9,4 +9,9 @@ States are those :mod:`ptm.jobs` and :mod:`ptm.campaign` judge from the
 job and campaign files; the monitor computes none of its own. The page
 reads only, unless the server is started with ``--allow-stop``, which adds
 one action: ask a job to stop at its next boundary.
+
+The same server serves the New-model page at ``/new``
+(:mod:`ptm_workbench.newmodel`): a standard model set up from a few
+choices and reviewed in full. It launches the job only when the server is
+started with ``--allow-run``.
 """

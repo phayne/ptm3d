@@ -108,6 +108,38 @@ Absolute positions are not sent to the page. Longitudes and latitudes are
 sent only for the map of a global run; a regional run's plan view uses the
 local frame alone.
 
+## New model
+
+`python -m ptm_workbench.monitor --root DIR` serves, besides the monitor at
+`/monitor`, the New-model page at `/new`: pick a body, a model type and a
+time window, give the few choices the preset asks for, and review exactly
+what will run before anything does. The review shows the config as it will
+be written, every key the preset wrote with its value, the engine default,
+the source and the reason, the issues `ptm.config.validate` found (an error
+blocks the run), the command and environment from `ptm.jobs.plan`, the
+engine binary and whether it was built from its checkout's HEAD, the input
+files with their SHA-256, the size from `ptm.estimate` (the wall time is
+not predicted; the monitor shows the time left in each phase once the run
+starts), and a Python script that writes the same config bytes and prints
+the same command. Choice labels and values carry the unit of the engine key
+the choice sets, from `ptm.config.schema`.
+
+Run writes the config to `DIR/<name>/config.yaml`, exactly as reviewed, and
+launches it with `ptm.jobs.submit` into `DIR/<name>/run`; the monitor then
+lists the job and, once it is DONE from its completion record, links its
+run. A run needs the server started with `--allow-run`; without it the page
+reviews only. `--engine` and `--engine-cwd` choose the engine binary and
+its working folder (default: as `ptm.run.resolve_engine` finds them). A
+run is refused when the config built from the choices does not have the
+SHA-256 the page showed, when an issue is an error, or when the folder
+already holds other files.
+
+Every model type, body, window, default, value and reason on the page comes
+from `ptm.presets`, `ptm.config`, `ptm.jobs.plan` and `ptm.estimate` through
+the endpoints `GET /api/presets`, `GET /api/schema`, `POST /api/setup/build`
+and `POST /api/setup/submit`; a test fails if the page or its server code
+writes a config key or a preset value of its own.
+
 ## Access
 
 The server listens on 127.0.0.1 only. Every API request must carry the
@@ -116,7 +148,9 @@ launch token. Requests whose `Host` is not the loopback address, or whose
 browser cannot read run data. The API reads runs and never writes to the
 served folder. The POST requests are the two exports, which need the token,
 a JSON body, and an output folder outside the served folder and the run
-folders, and the page's diagnostics record (below).
+folders, and the page's diagnostics record (below). The monitor's server
+adds the New-model page's two POST requests (above); only a run, with
+`--allow-run`, writes under the served folder, and only into the job's own folder.
 
 ## Client diagnostics
 
@@ -146,7 +180,10 @@ against the schema (no other keys, ASCII text of bounded length, at most
 | `ptm_workbench/maps.py` | longitude-latitude map mesh of a global run, and which 2-D view a run gets |
 | `ptm_workbench/actions.py` | exports (checked requests, one background job at a time) and comparisons |
 | `ptm_workbench/ice.py` | ice products of the Ice stability page, through `Run.stat` |
+| `ptm_workbench/newmodel.py` | the New-model page: presets, schema, review (`ptm.presets`, `ptm.jobs.plan`, `ptm.estimate`) and launch (`ptm.jobs.submit`) |
+| `ptm_workbench/monitor/` | the monitor page and the server that also serves the New-model page |
 | `ptm_workbench/static/` | page, styles, scripts; `js/renderer.js` is the renderer interface and `js/renderer_three.js` its three.js implementation |
 | `tests/test_workbench.py` | HTTP tests against run folders written in a temporary directory (`python3 workbench/tests/test_workbench.py`) |
 | `tests/test_ptm_import.py` | which `ptm` is imported when an older one is first on the path: this checkout's, or a refusal naming the one imported (`python3 workbench/tests/test_ptm_import.py`) |
+| `tests/test_newmodel.py` | the New-model endpoints with a fake engine: the review equals `ptm`'s answers, the script writes the same bytes, launch and refusals, and a guard against config keys and preset values in the page (`python3 workbench/tests/test_newmodel.py`) |
 | `tests/test_diagnostics.py` | the diagnostics endpoint: token, size cap, validation, standard error and session log (`python3 workbench/tests/test_diagnostics.py`) |
