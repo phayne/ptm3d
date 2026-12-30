@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PTM3D new model</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/newmodel.css">
+<script type="module" src="/static/js/newmodel.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <a href="/" class="brand">PTM3D workbench</a>
+  <span class="crumb">New model</span>
+  <span class="spacer"></span>
+  <a id="monitor-link" href="/monitor">Monitor</a>
+  <label class="toggle"><input type="checkbox" id="dark"> Dark</label>
+</header>
+<div id="alert" class="alert" role="alert" hidden></div>
+
+<main class="page newmodel">
+  <p class="muted small">Every body, model type, window, default, value and reason on this page comes from ptm.presets, ptm.config, ptm.jobs.plan and ptm.estimate through the server. Nothing runs until you press Run.</p>
+
+  <section id="step-body" class="step" aria-labelledby="body-title">
+    <h2 id="body-title">1 Body</h2>
+    <div id="bodies" class="options" role="radiogroup" aria-labelledby="body-title"></div>
+  </section>
+
+  <section id="step-type" class="step" aria-labelledby="type-title" hidden>
+    <h2 id="type-title">2 Model type</h2>
+    <div id="types" class="options" role="radiogroup" aria-labelledby="type-title"></div>
+  </section>
+
+  <section id="step-window" class="step" aria-labelledby="window-title" hidden>
+    <h2 id="window-title">3 Window</h2>
+    <div id="windows" class="options" role="radiogroup" aria-labelledby="window-title"></div>
+  </section>
+
+  <section id="step-choices" class="step" aria-labelledby="choices-title" hidden>
+    <h2 id="choices-title">4 Key choices</h2>
+    <p class="muted small">A blank field leaves the choice to the preset; the value it would use is shown in gray.</p>
+    <form id="choices-form" class="choices" autocomplete="off">
+      <div id="choices"></div>
+      <label class="choice"><span class="cname">Job name</span>
+        <input id="job-name" type="text" spellcheck="false">
+        <span class="muted small">A new folder under the monitor's root, holding the config and the job's output; the review names both. Blank: chosen by the server.</span></label>
+      <button id="review" type="submit">Review</button>
+    </form>
+  </section>
+
+  <section id="step-review" class="step" aria-labelledby="review-title" hidden>
+    <h2 id="review-title">5 Review</h2>
+    <p id="review-facts" class="facts"></p>
+    <h3>Summary (ptm.presets)</h3>
+    <pre id="summary" class="code wrap"></pre>
+
+    <h3>Issues</h3>
+    <table class="table issues"><thead><tr><th>Severity</th><th>Key</th><th>Problem</th><th>Action</th></tr></thead>
+      <tbody id="issues-body"></tbody></table>
+    <p id="issues-none" class="muted" hidden>None: ptm.config.validate and the preset found no issue.</p>
+
+    <h3>Keys written, and why</h3>
+    <p class="muted small">Every key the preset wrote, with the engine default from the schema. Every other key keeps its engine default.</p>
+    <table class="table changed"><thead><tr><th>Key</th><th>Value</th><th>Engine default</th><th>Source</th><th>Reason</th></tr></thead>
+      <tbody id="changed-body"></tbody></table>
+
+    <details id="advanced" class="advanced">
+      <summary>Advanced: every engine key <span id="adv-count" class="muted small"></span></summary>
+      <p class="muted small">Every key the engine reads, from ptm.config.schema, with the value this run uses and where it comes from. An edit is the value as you would write it after the key in a config file; Apply sends the edits to the server, where ptm checks and reads them as the engine does, marks them in the review and records them in the config. A key without an edit field cannot be edited here, and says why.</p>
+      <div class="adv-bar">
+        <input id="adv-search" type="search" spellcheck="false" placeholder="Search keys, sections and docs" aria-label="Search keys">
+        <label class="small"><input id="adv-written" type="checkbox"> Written and edited keys only</label>
+      </div>
+      <table class="table adv"><thead><tr><th>Key</th><th>Type</th><th>Value</th><th>Engine default</th><th>Source</th><th>Edit</th></tr></thead>
+        <tbody id="adv-body"></tbody></table>
+      <p class="adv-actions"><button id="adv-apply" type="button">Apply edits and review again</button>
+        <button id="adv-clear" type="button">Clear all edits</button>
+        <span id="adv-pending" class="small" aria-live="polite"></span></p>
+    </details>
+
+    <h3>Config (<span id="config-file"></span>)</h3>
+    <pre id="yaml" class="code"></pre>
+
+    <h3>Command and environment (ptm.jobs.plan)</h3>
+    <ul id="refusals" class="refusals"></ul>
+    <ul id="plan-warnings" class="plan-warnings"></ul>
+    <pre id="command" class="code"></pre>
+    <details><summary>Environment passed to the engine</summary><pre id="environment" class="code"></pre></details>
+    <p id="engine" class="small"></p>
+    <h3>Input files</h3>
+    <table class="table"><thead><tr><th>Key</th><th>Role</th><th>Status</th><th>Bytes</th><th>SHA-256</th></tr></thead>
+      <tbody id="inputs-body"></tbody></table>
+    <p id="inputs-none" class="muted" hidden>The config names no input file.</p>
+
+    <h3>Size (ptm.estimate)</h3>
+    <table class="table estimate"><tbody id="estimate-body"></tbody></table>
+    <details><summary>What the size rests on</summary><ul id="estimate-notes" class="small"></ul></details>
+
+    <h3>Copy as script</h3>
+    <p class="muted small">Python that writes the same config bytes (ptm.presets) and prints the same plan (ptm.jobs.plan).</p>
+    <pre id="script" class="code"></pre>
+    <p><button id="copy-script" type="button">Copy script</button> <span id="copied" class="muted small" aria-live="polite"></span></p>
+  </section>
+
+  <section id="step-run" class="step" aria-labelledby="run-title" hidden>
+    <h2 id="run-title">6 Run detached</h2>
+    <ul id="blocked" class="refusals"></ul>
+    <p><button id="run" type="button" class="primary">Run</button> <span id="run-note" class="muted small"></span></p>
+    <div id="job" hidden>
+      <p><span class="muted">Job</span> <span id="job-name-shown" class="jname"></span>
+        <span id="job-state" class="state"></span></p>
+      <p id="job-reason" class="why"></p>
+      <p><a id="job-monitor" href="/monitor">Open the monitor</a> <a id="job-run" hidden>Open the run</a></p>
+    </div>
+  </section>
+</main>
+</body>
+</html>

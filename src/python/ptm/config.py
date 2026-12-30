@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import engine_defaults, engine_schema
 
 __all__ = ["ENGINE_ENV_VF_NAMES", "ENGINE_ENV_VF_PREFIXES", "Issue", "KeySpec", "NO_DEFAULT",
-           "VF_METHOD_KEYS", "dumps", "loads", "schema", "validate"]
+           "VF_METHOD_KEYS", "VF_NOT_OFFERED", "dumps", "engine_value", "loads", "read_value",
+           "schema", "validate"]
 
 
 class _NoDefault:
@@ -242,7 +244,9 @@ _BUILDER_TEXT = {
     "mc": ("Monte Carlo", "radiation.use_monte_carlo_vf: true"),
 }
 
-_VF_NOT_OFFERED = "not offered in setup: standard sparse view factors only"
+#: Why setup refuses a view-factor method key away from its default.
+VF_NOT_OFFERED = "not offered in setup: standard sparse view factors only"
+_VF_NOT_OFFERED = VF_NOT_OFFERED
 
 #: engine_env variables that change how view factors are built or what the
 #: radiation exchange uses, from the engine's getenv calls: every PTM_HMATRIX_*
@@ -908,6 +912,324 @@ def _plain_thermophysical_issue(key: str, leaf: str, name: str, value: Any, gene
     if generic:
         return Issue(key, severity, message, f"Set generic_body.surface.{name} instead.")
     return Issue(key, severity, message, _builtin_action(name, value, flat))
+
+
+#: Number keys whose value stands for something else when it is a placeholder:
+#: ``{key: (test, meaning, the engine's words)}``. The test is ``"<0"``, ``"<=0"``,
+#: ``"==-1"``, ``"<=-900"`` or ``"any"``; the words are quoted from the key's
+#: doc or the header comments of config_parser.h, which test_presets_edits
+#: checks. The thermophysical overrides are applied at >= 0 (albedo) and > 0
+#: (the others), ptm_thermal_sim.cpp (hasThermophysicalOverrides).
+_BODY = "the body's value"
+_SECTION_OVERRIDES = "A negative value leaves the body's value."
+PLACEHOLDERS: Dict[str, Tuple[str, str, str]] = {
+    "mesh.latitude_override": ("<=-900", "off", "Applied when latitude_override > -900 "
+                                                "(default -999 = off)"),
+    "mesh.longitude_override": ("<=-900", "unset (read with latitude_override)",
+                                "Applied when latitude_override > -900"),
+    "thermal.equilibration_steps_per_day": (
+        "==-1", "unset: equilibration_samples_per_diurnal_cycle applies", "-1 = unset"),
+    "thermal.equilibration_samples_per_diurnal_cycle": ("<=0", "the output cadence",
+                                                        "<= 0 = the output cadence"),
+    "thermal.equilibration_cycles": ("==-1", "1 replay", "-1 = 1 replay"),
+    "thermal.integration_days": ("==-1", "the output window", "-1 = the output window"),
+    "thermal.integration_steps": ("<=0", "unset: integration_days applies",
+                                  "integration_steps (> 0 takes precedence)"),
+    "thermal.geothermal_heat_flow": ("<=0", _BODY, "<= 0 = the body's value"),
+    "thermal.analytic_seed_cycles": ("==-1", "follows spinup_seed",
+                                     "-1 (default): follow spinup_seed"),
+    "thermal.ice_stability.grain_density_kgm3": ("==-1", _BODY, "-1 = the body's value"),
+    "thermal.ice_stability.n_depth_subsamples": ("==-1", "every depth node",
+                                                 "-1 = every depth node"),
+    "generic_body.orbit.semi_major_axis_au": ("<=0", "no orbit given",
+                                              "semi_major_axis_au > 0 marks the orbit as given"),
+    "generic_body.spin.period_hours": ("<=0", "no spin given",
+                                       "(key period_hours) > 0 marks the spin as given"),
+    "generic_body.surface.chi": ("==-1", "2.7", "(-1 = 2.7)"),
+    "thermophysical.constant_thermal_inertia": ("<=0", "off: " + _BODY, _SECTION_OVERRIDES),
+    "thermophysical.albedo_override": ("<0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.emissivity_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.ks_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.kd_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.H_override": ("<=0", _BODY, _SECTION_OVERRIDES),
+    "thermophysical.albedo_hapke_w": ("<0", "derived from the Bond albedo A0, for the log",
+                                      "<0 = derived from the Bond albedo A0 for the log"),
+    "advanced.default_visible_albedo": ("any", "not read by the engine",
+                                        "not read by the engine"),
+}
+for _leaf in ("eccentricity", "inclination_deg", "lon_ascending_node_deg", "arg_perihelion_deg",
+              "mean_anomaly_deg"):
+    PLACEHOLDERS[f"generic_body.orbit.{_leaf}"] = (
+        "<0", "not applied", "The angles and the eccentricity are applied when >= 0")
+for _leaf in ("albedo", "emissivity", "ks", "kd", "rhos", "rhod", "H", "cp0", "Qb"):
+    PLACEHOLDERS[f"generic_body.surface.{_leaf}"] = ("==-1", "not set", "(-1 = not set)")
+
+#: Number keys with a negative default whose docs state no meaning for it, and why none is shown.
+PLACEHOLDERS_NONE: Dict[str, str] = {
+    "generic_body.shape.radius_km": "its doc states no meaning for -1; read for a generic body only",
+    "generic_body.spin.pole_ra_deg": "its doc states no meaning for -1; read for a generic body only",
+    "generic_body.spin.pole_dec_deg": (
+        "its doc states no meaning for -1; read for a generic body only"),
+}
+
+_PLACEHOLDER_TESTS = {
+    "<0": lambda v: v < 0, "<=0": lambda v: v <= 0, "==-1": lambda v: v == -1,
+    "<=-900": lambda v: v <= -900, "any": lambda v: True,
+}
+
+
+def placeholder_meaning(key: str, value: Any) -> str:
+    """What a placeholder value of a key stands for, e.g. ``"the body's value"``; ``""`` otherwise.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    value : object
+        Its value.
+
+    Returns
+    -------
+    str
+        The meaning from :data:`PLACEHOLDERS` when ``value`` is a number
+        that passes the key's test, else ``""``.
+    """
+    entry = PLACEHOLDERS.get(key)
+    if entry is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    return entry[1] if _PLACEHOLDER_TESTS[entry[0]](value) else ""
+
+
+#: Number keys whose value has a physical range the engine does not check, beyond the
+#: placeholder that keeps the body's value: key -> (test of a refused value, the range).
+#: The overrides are applied as given past the placeholder (ptm_thermal_sim.cpp, the
+#: "Scalar property overrides" block: albedo_override >= 0, emissivity_override > 0).
+#: thermal_n is the layer growth factor 1 + 1/n (thermal_model.cpp, generateStableGrid),
+#: unused under the adaptive grid the engine builds, and meaningless at n <= 0.
+PHYSICAL_RANGES: Dict[str, Tuple[Callable[[float], bool], str]] = {
+    "thermophysical.albedo_override": (
+        lambda v: v >= 1.0, "a Bond albedo must be below 1 (at 1 no sunlight is absorbed); "
+                            "a negative value keeps the body's value"),
+    "thermophysical.emissivity_override": (
+        lambda v: v > 1.0, "an emissivity is at most 1; 0 or less keeps the body's value"),
+    "thermal.thermal_n": (
+        lambda v: v <= 0, "the layer growth factor 1 + 1/n needs a positive n (the engine's "
+                          "adaptive depth grid does not read it)"),
+}
+
+#: Text keys the engine reads as one of a fixed set of values, from the code that reads
+#: each: key -> (values, how the engine folds the text before comparing, source file).
+#: Any other value stops the run (most keys) or is read as the default without a message
+#: (albedo_model: only "hapke" switches the law; coupling_select_mode: the config value is
+#: not checked, and any value but "physics" selects like "legacy"). Folding: "exact";
+#: "lower" (case ignored); "squash" (case, '_', '-' and spaces ignored).
+ENGINE_CHOICES: Dict[str, Tuple[Tuple[str, ...], str, str]] = {
+    # config_parser.cpp, ConfigParser::validate (lateral_conduction) and the output checks
+    "thermal.lateral_scheme": (("monolithic", "balanced"), "exact",
+                               "src/cpp/tools/config_parser.cpp"),
+    "output.format": (("binary", "vtk"), "exact", "src/cpp/tools/config_parser.cpp"),
+    "output.vtk_mode": (("thermal", "complete", "both"), "exact",
+                        "src/cpp/tools/config_parser.cpp"),
+    # config_parser.cpp, loadFromYAML: lowercased, and "hapke" is the one value read
+    "thermophysical.albedo_model": (("", "hapke"), "lower", "src/cpp/tools/config_parser.cpp"),
+    # parseConductivityModel
+    "thermophysical.conductivity_model": (
+        ("", "hayne2017", "hayne", "default", "martinez2021", "martinez",
+         "martinezsiegler2021"), "squash", "src/cpp/thermal/conductivity_model.h"),
+    # ptm_thermal_sim.cpp: the column-step, ice-criterion, coupling, exchange and GPU checks
+    "thermal.column_step": (("legacy", "midpoint"), "exact", "src/cpp/main/ptm_thermal_sim.cpp"),
+    "thermal.ice_stability.criterion": (("retention", "flux"), "exact",
+                                        "src/cpp/main/ptm_thermal_sim.cpp"),
+    "radiation.exchange_selection": (("all", "shadow"), "exact",
+                                     "src/cpp/main/ptm_thermal_sim.cpp"),
+    "radiation.coupling_select_mode": (("physics", "legacy"), "exact",
+                                       "src/cpp/main/ptm_thermal_sim.cpp"),
+    "radiation.coupling_mode": (("bounded", "fixed", "legacy"), "exact",
+                                "src/cpp/main/ptm_thermal_sim.cpp"),
+    "gpu.placement_policy": (("auto", "shared", "disjoint"), "lower",
+                             "src/cpp/main/ptm_thermal_sim.cpp"),
+    "gpu.thin_margin_policy": (("refuse", "separate"), "lower",
+                               "src/cpp/main/ptm_thermal_sim.cpp"),
+    # ice_retention.cpp, parseIceInventory
+    "thermal.ice_stability.ice_inventory": (("pore_filling", "weight_fraction"), "exact",
+                                            "src/cpp/ice/ice_retention.cpp"),
+    # illumination_model.cpp: isKnownPrimaryPhaseFunction, setSolarDiskScheme,
+    # setSolarLimbDarkening
+    "illumination.primary_phase_function": (("auto", "lambert", "earth_empirical"), "exact",
+                                            "src/cpp/illumination/illumination_model.cpp"),
+    "illumination.solar_disk_scheme": (("legacy", "chord", "reference"), "exact",
+                                       "src/cpp/illumination/illumination_model.cpp"),
+    "illumination.solar_limb_darkening": (("none", "neckel_labs"), "exact",
+                                          "src/cpp/illumination/illumination_model.cpp"),
+}
+
+_FOLDS: Dict[str, Callable[[str], str]] = {
+    "exact": lambda s: s,
+    "lower": lambda s: s.lower(),
+    "squash": lambda s: re.sub(r"[_\- ]", "", s).lower(),
+}
+
+
+def range_refusal(key: str, value: Any) -> str:
+    """Why ``value`` is outside the physical range of ``key`` (:data:`PHYSICAL_RANGES`), or ``""``.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    value : object
+        The value as the engine reads it (:func:`engine_value`).
+
+    Returns
+    -------
+    str
+        The refusal, naming the key and the range; ``""`` when the value is
+        in range, not a number, or the key has no range here.
+    """
+    entry = PHYSICAL_RANGES.get(key)
+    if entry is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    outside, text = entry
+    return f"{key} = {value!r} is out of range: {text}." if outside(value) else ""
+
+
+def choice_refusal(key: str, value: Any) -> str:
+    """Why ``value`` is not one the engine accepts for ``key`` (:data:`ENGINE_CHOICES`), or ``""``.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    value : object
+        The value as the engine reads it (text for a text key).
+
+    Returns
+    -------
+    str
+        The refusal, naming the key and the values the engine reads; ``""``
+        for a value it accepts or a key without a fixed set.
+    """
+    entry = ENGINE_CHOICES.get(key)
+    if entry is None:
+        return ""
+    values, fold, source = entry
+    folded = _FOLDS[fold](str(value))
+    if folded in {_FOLDS[fold](v) for v in values}:
+        return ""
+    shown = ", ".join(repr(v) for v in values if v)
+    case = {"exact": "", "lower": " (case ignored)",
+            "squash": " (case, '_', '-' and spaces ignored)"}[fold]
+    return (f"{key} = {value!r} is not one of {shown}{case}, the values the engine reads "
+            f"({source.rsplit('/', 1)[-1]}).")
+
+
+# Hexadecimal text, which the engine reads for a number key as a number: refused in an edit
+# of a key that is not an integer, where it is a mistake rather than a way to write a value.
+_HEX_TEXT = re.compile(r"\s*[+-]?0[xX]")
+
+
+def engine_value(key: str, value: Any) -> Any:
+    """The value the engine reads for one key, as a plain Python value.
+
+    Each scalar is converted as yaml-cpp converts it for the key's type, so
+    the text ``"1e3"`` for a number key gives 1000.0, ``"yes"`` for a bool key
+    gives True, and a number for a text key gives the text it is written as.
+    The items of a list key are converted the same way. A value the engine
+    would stop on, or read as something other than it seems (an integer
+    with a leading 0, which it reads as octal), is refused, and so is a
+    number that is not finite.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key, as in :func:`schema`.
+    value : object
+        Value as loaded from YAML (see :func:`loads`), or text.
+
+    Returns
+    -------
+    object
+        bool, int, float or str for a scalar key (``"auto"`` stays text for
+        ``radiation.gpu_batch_size``, where the engine reads it as 0); a list
+        for a list key.
+
+    Raises
+    ------
+    ValueError
+        If ``key`` is not an engine key or the value is refused; the message
+        says what to give instead.
+    """
+    spec = schema().get(key) if isinstance(key, str) else None
+    if spec is None:
+        raise ValueError(f"{key!r} is not a config key the engine reads.")
+    if spec.type in ("float", "list[float]"):
+        items = value if isinstance(value, list) else [value]
+        hexed = [v for v in items if isinstance(v, str) and _HEX_TEXT.match(v)]
+        if hexed:
+            raise ValueError(f"{key} = {hexed[0]!r} is hexadecimal text, refused for a key that "
+                             f"is not an integer. Give the number in decimal.")
+    issue = _type_issue(key, spec, value)
+    if issue is not None and not (spec.type == "str" and issue.severity == "warning"):
+        raise ValueError(f"{issue.message} {issue.action}")
+    if spec.type.startswith("list["):
+        elem = spec.type[5:-1]
+        if value is None or elem == "dict":
+            return value
+        items = [_engine_read(_CTYPE[elem], v)[1] for v in value]
+        bad = [v for v in items if isinstance(v, float) and not math.isfinite(v)]
+        if bad:
+            raise ValueError(f"{key} holds a number that is not finite ({bad[0]!r}). Give "
+                             f"finite numbers.")
+        return items
+    if key == "radiation.gpu_batch_size" and value == "auto":
+        return value
+    _, read = _engine_read(_ctype(key, spec.type), value)
+    if isinstance(read, float) and not math.isfinite(read):
+        raise ValueError(f"{key} = {value!r} is not a finite number. Give a finite number.")
+    return read
+
+
+def read_value(key: str, text: str) -> Any:
+    """The value the engine reads for one key from the text of its YAML value.
+
+    The text is what would follow ``key:`` in a config file. It is loaded
+    as :func:`loads` loads a config (YAML 1.2 core scalars, as the engine's
+    parser), then converted by :func:`engine_value`. A list is written in
+    flow style, e.g. ``[0.1, 0.5]``.
+
+    Parameters
+    ----------
+    key : str
+        Dotted engine key.
+    text : str
+        YAML text of the value.
+
+    Returns
+    -------
+    object
+        As :func:`engine_value`.
+
+    Raises
+    ------
+    ValueError
+        If the text is not YAML, or :func:`engine_value` refuses the value.
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"the value of {key} must be given as text, not "
+                         f"{type(text).__name__}.")
+    spec = schema().get(key) if isinstance(key, str) else None
+    if spec is not None and spec.type in ("float", "list[float]") and \
+            re.search(r"(?<![\w.])[+-]?0[xX]", text):
+        raise ValueError(f"the text {text!r} given for {key} is hexadecimal, refused for a key "
+                         f"that is not an integer. Give the number in decimal.")
+    yaml, loader, _ = _yaml()
+    try:
+        value = yaml.load(text, Loader=loader)
+    except yaml.YAMLError as exc:
+        problem = getattr(exc, "problem", None) or "not readable"
+        raise ValueError(f"the text {text!r} given for {key} is not a YAML value "
+                         f"({problem}).") from None
+    return engine_value(key, value)
 
 
 # --------------------------------------------------------------------------
