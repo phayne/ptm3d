@@ -14,6 +14,7 @@ Format of :data:`LADDERS`: ``{"<model type>/<body>": row}``, each row::
         "resolution": 3,                     # icosphere level the ladder ran on
         "incidence_angle_albedo": False,     # albedo law it ran with
         "scope": "column",                   # what the error covers, see below
+        "bottom_z_m": [0.388, 0.471],        # optional, two deepest grid nodes, see below
         "dates": ["2026-04-05T00:00:00", ...],   # start dates, UTC
         "reference": "N=128 at each start date; ...",  # reference run and its check
         "ladder": [{"N": 32, "worst_max_K": 0.170, "worst_z_m": 0.388,
@@ -30,6 +31,9 @@ output frame of the window. Its rungs also give ``worst_z_m``, the depth [m]
 of the node with the worst error (0 for the surface), ``surface_max_K``, the
 surface part alone, which is documentation, and optionally ``worst_frame``,
 the output frame of the worst error (0 is the start of the window). A
+``"column"`` row may give ``bottom_z_m``, the depths [m] of the two deepest
+nodes of the ground grid: the error is flat over them (zero-flux bottom), so
+a worst node at either is said to be at the bottom of the ground grid. A
 ``"surface"`` error covers the surface temperature at every output frame
 only. ``worst_max_K`` is the per-face maximum error [K], maximized over
 faces, the scope, the output frames and the start dates in ``dates``; a rung
@@ -67,6 +71,7 @@ LADDERS: Dict[str, Dict[str, Any]] = {
         "resolution": 3,
         "incidence_angle_albedo": False,
         "scope": "column",
+        "bottom_z_m": [0.3879249297763219, 0.4706301768531821],
         "dates": ["2026-04-05T00:00:00", "2026-06-30T15:43:12", "2026-09-25T07:26:24",
                   "2026-12-20T23:09:36"],
         "reference": ("N=128 at each start date; N=256 differs from it by at most 3.1e-05 K over "
@@ -94,6 +99,7 @@ LADDERS: Dict[str, Dict[str, Any]] = {
                 "resolution": 5,
                 "incidence_angle_albedo": False,
                 "scope": "column",
+                "bottom_z_m": [0.3879249297763219, 0.4706301768531821],
                 "dates": ["2026-04-05T00:00:00", "2026-06-30T15:43:12", "2026-09-25T07:26:24",
                           "2026-12-20T23:09:36"],
                 "reference": ("N=64 at each start date; N=88 differs from it by at most 0.0031 K "
@@ -144,6 +150,7 @@ LADDERS: Dict[str, Dict[str, Any]] = {
         "resolution": 4,
         "incidence_angle_albedo": False,
         "scope": "column",
+        "bottom_z_m": [0.42065988725116105, 0.5306181219400162],
         "dates": ["2025-01-01T00:00:00", "2026-09-01T19:19:05", "2026-12-16T20:04:47"],
         "reference": ("N=512 at each start date; N=1024 differs from it by at most 7.6e-06 K over "
                       "the whole column at every output frame at 2026-09-01T19:19:05 and by at "
@@ -166,6 +173,7 @@ LADDERS: Dict[str, Dict[str, Any]] = {
                 "resolution": 5,
                 "incidence_angle_albedo": False,
                 "scope": "column",
+                "bottom_z_m": [0.42065988725116105, 0.5306181219400162],
                 "dates": ["2026-09-01T19:19:05"],
                 "reference": ("N=512, not checked against a longer run at this level (on level 4, "
                               "N=1024 differs from N=512 by at most 7.6e-06 K)"),
@@ -189,6 +197,7 @@ LADDERS: Dict[str, Dict[str, Any]] = {
         "resolution": 3,
         "incidence_angle_albedo": False,
         "scope": "column",
+        "bottom_z_m": [1.0020781390014508, 1.1929501654779178],
         "dates": ["2026-01-01T00:00:00", "2026-02-14T00:00:00"],
         "reference": ("N=64 at each start date; N=128 equals it at every face, depth and output "
                       "frame at 2026-01-01T00:00:00"),
@@ -212,6 +221,7 @@ LADDERS: Dict[str, Dict[str, Any]] = {
                 "resolution": 4,
                 "incidence_angle_albedo": False,
                 "scope": "column",
+                "bottom_z_m": [1.0020781390014508, 1.1929501654779178],
                 "dates": ["2026-01-01T00:00:00"],
                 "reference": ("N=16; N=32 differs from it by at most 3.1e-05 K over the whole "
                               "column at every output frame"),
