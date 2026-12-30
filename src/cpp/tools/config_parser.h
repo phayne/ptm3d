@@ -75,8 +75,8 @@ struct SimulationConfig {
     struct ThermalParams {
         bool run_thermal_mesh = false;  // solve the heat equation on every facet
         int threads = 0;  // 0 = auto
-        // Spin-up before the output window, in diurnal cycles of real
-        // ephemeris forcing. The same total on every solver path.
+        // Spin-up before the output window [day/night cycles]: diurnal cycles of
+        // real ephemeris forcing. The same total on every solver path.
         // equilibration_cycles changes only how the total is reached. The CPU
         // analytic pre-conditioner (analytic_seed_cycles, off under the default
         // spinup_seed: physical) is not counted here.
