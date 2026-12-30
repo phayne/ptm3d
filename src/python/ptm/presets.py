@@ -18,7 +18,8 @@ The spin-up length follows from one accuracy criterion (choice
 :mod:`ptm.spinup_ladders`; a body without a measured ladder is refused. At or
 above the level of a resolution check, the length is the larger of the
 ladder's and the check's. The criterion bounds the spin-up error over the
-whole ground column (surface and subsurface), not the accuracy of the model.
+whole ground column (surface and subsurface) at every output frame, not the
+accuracy of the model.
 A level whose spin-up was not measured over the whole column is marked NOT
 TESTED and warned; a level above the finest such level is refused when the
 measured error grows with level (:func:`_level_status`).
@@ -153,10 +154,9 @@ def _days(value: float) -> str:
 
 
 # What the spin-up criterion covers, in the spin-up reason and the header.
-_SPINUP_SCOPE = ("The accuracy criterion covers the whole column (surface and subsurface): the "
-                 "surface at every output frame and every node of the engine's default ground "
-                 "grid at the end of the measured diurnal window; this is spin-up error, not "
-                 "model accuracy.")
+_SPINUP_SCOPE = ("The accuracy criterion covers the whole column (surface and subsurface) at "
+                 "every output frame: every node of the engine's default ground grid over the "
+                 "measured diurnal window; this is spin-up error, not model accuracy.")
 
 # What a ladder's error covers (its "scope"; see ptm.spinup_ladders). A preset's
 # own ladder must cover the whole column; a check may cover the surface only.
@@ -168,7 +168,7 @@ _SCOPE_WORDS = {_COLUMN: "over the whole column", _SURFACE: "on the surface only
 # a criterion below the ladder's range.
 _LADDER_NOTES = {
     "global_body/Europa": (
-        " The smallest criterion offered (0.083 K) rests on N=256, whose 0.041 K error is a "
+        " The smallest criterion offered (0.085 K) rests on N=256, whose 0.042 K error is a "
         "single step of unknown cause between N=256 and the N=512 reference, seen at the "
         "surface and at depth; N=1024 differs from N=512 by at most 7.6e-06 K."),
 }
@@ -785,6 +785,10 @@ def _check_ladder_row(row: Mapping[str, Any], bad: Callable[[str], PresetError])
             if z == 0 and "surface_max_K" in rung and surface != err:
                 raise bad(f"at N={n:g} the worst node is the surface (worst_z_m 0), but "
                           f"surface_max_K {surface!r} is not the whole-column error {err!r}")
+            # Output frame of the worst error (0 = the start of the window), optional.
+            frame = rung.get("worst_frame", 0)
+            if not _is_int(frame) or frame < 0:
+                raise bad(f"worst_frame {frame!r} at N={n:g} is not an int >= 0")
         previous_n, previous_err = float(n), float(err)
 
 
@@ -848,7 +852,8 @@ def _level_status(ladder: Mapping[str, Any], level: int) -> Tuple[bool, str]:
     """Whether a level was tested over the whole column, and the header line that says so.
 
     A level is tested when the preset's ladder or a whole-column resolution
-    check ran on it; any other level is NOT TESTED. A level above the finest
+    check ran on it, even at 1 start date (the line gives the number of
+    start dates); any other level is NOT TESTED. A level above the finest
     tested one is refused when the measured error grows with level
     (:func:`_growth_with_level`), since its spin-up length is then not known;
     otherwise it is built, marked NOT TESTED and warned.
@@ -860,8 +865,11 @@ def _level_status(ladder: Mapping[str, Any], level: int) -> Tuple[bool, str]:
     """
     levels = _column_levels(ladder)
     if level in levels:
+        rows = [ladder] + [c for c in ladder.get("resolution_checks", [])
+                           if c["scope"] == _COLUMN]
+        dates = max(len(r["dates"]) for r in rows if r["resolution"] == level)
         return True, (f"Icosphere level {level}: tested (spin-up measured over the whole column "
-                      f"on this level).")
+                      f"on this level, at {_dates_text(dates)}).")
     finest = levels[-1]
     if level > finest:
         growth = _growth_with_level(ladder)
@@ -887,9 +895,17 @@ def _rung(ladder: Mapping[str, Any], n: float) -> Mapping[str, Any]:
 
 
 def _depth_text(rung: Mapping[str, Any]) -> str:
-    """``", worst at 0.39 m depth (surface 0.019 K)"`` for a whole-column rung."""
+    """``", worst at 0.39 m depth at the start of the window (surface 0.019 K)"``.
+
+    For a whole-column rung; the output frame is said only when the rung
+    gives ``worst_frame``.
+    """
     z = rung["worst_z_m"]
     where = "at the surface" if z == 0 else f"at {z:#.2g} m depth"
+    if "worst_frame" in rung:
+        frame = rung["worst_frame"]
+        where += (" at the start of the window" if frame == 0 else
+                  f" at output frame {frame} of the window")
     if "surface_max_K" not in rung:
         return f", worst {where}"
     return f", worst {where} (surface {_k(rung['surface_max_K'])} K)"
@@ -1216,8 +1232,8 @@ def _spinup_reason(key: str, name: str, ladder: Mapping[str, Any], accuracy: flo
                 f"{_dates_text(len(check['dates']))}.")
     rung = _rung(ladder, ladder_n)
     text = (f"{head} The error is the largest change of temperature at any face and depth "
-            f"(the surface at every output frame, the subsurface at the end of the diurnal "
-            f"window) "
+            f"(every node of the ground grid, the surface included, at every output frame of "
+            f"the diurnal window) "
             f"against the reference, {ladder['reference']}; measured on icosphere "
             f"level {ladder['resolution']} with incidence_angle_albedo "
             f"{str(ladder['incidence_angle_albedo']).lower()} at {', '.join(ladder['dates'])}: "

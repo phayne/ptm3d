@@ -91,9 +91,9 @@ PLACEHOLDER = {
 }
 
 # What the criterion covers, as the header and the spin-up reason say it.
-SCOPE = ("The accuracy criterion covers the whole column (surface and subsurface): the surface at "
-         "every output frame and every node of the engine's default ground grid at the end of the "
-         "measured diurnal window; this is spin-up error, not model accuracy.")
+SCOPE = ("The accuracy criterion covers the whole column (surface and subsurface) at every output "
+         "frame: every node of the engine's default ground grid over the measured diurnal window; "
+         "this is spin-up error, not model accuracy.")
 
 # Spin-up length each preset gets from PLACEHOLDER at the default 0.5 K.
 PLACEHOLDER_N = {"Moon": 32.0, "Europa": 128.0, "Mercury": 4.0}
@@ -422,8 +422,10 @@ def test_changed_lists_every_key_with_source_and_reason():
     assert reason.endswith(" " + SCOPE), reason
     assert "At N=32 the error is 0.030 K, worst at 0.39 m depth (surface 0.0040 K)." in reason, \
         reason
-    assert "the surface at every output frame, the subsurface at the end of the diurnal " \
-        "window" in reason, reason
+    assert "(every node of the ground grid, the surface included, at every output frame of " \
+        "the diurnal window)" in reason, reason
+    # The subsurface is scored at every output frame, not at the end of the window only.
+    assert "end of the" not in reason, reason
     assert "shortest measured" not in reason, reason
     assert "icosphere level 3 with incidence_angle_albedo false" in reason, reason
     one = _reasons(presets.build("global_body", body="Mercury"))["thermal.equilibration_orbits"]
@@ -761,6 +763,12 @@ def test_ladder_table_checked():
         (lambda r: r["ladder"][1].update(surface_max_K="0.1"), "surface_max_K '0.1' at N=16"),
         (lambda r: r["ladder"][1].update(worst_z_m=0), "at N=16 the worst node is the surface "
          "(worst_z_m 0), but surface_max_K 0.05 is not the whole-column error 0.3"),
+        (lambda r: r["ladder"][1].update(worst_frame=-1), "worst_frame -1 at N=16 is not an int "
+         ">= 0"),
+        (lambda r: r["ladder"][1].update(worst_frame=1.0), "worst_frame 1.0 at N=16"),
+        (lambda r: r["ladder"][1].update(worst_frame=True), "worst_frame True at N=16"),
+        (lambda r: r["ladder"][1].update(worst_frame="0"), "worst_frame '0' at N=16"),
+        (lambda r: r["ladder"][1].update(worst_frame=None), "worst_frame None at N=16"),
     ]
     for change, words in cases:
         with _ladders(broken(change)):
@@ -782,6 +790,17 @@ def test_ladder_table_checked():
             "0.030 K).\n" in moon.header, moon.header
         assert presets._depth_text(presets._ladder("global_body/Moon")["ladder"][1]) == \
             ", worst at 0.39 m depth"
+    # The output frame of the worst error is optional and said only when given: frame 0 is
+    # the start of the window, any other frame is named.
+    rung = {"N": 16, "worst_max_K": 0.3, "worst_z_m": 0.39, "surface_max_K": 0.05}
+    assert presets._depth_text(rung) == ", worst at 0.39 m depth (surface 0.050 K)"
+    assert presets._depth_text(dict(rung, worst_frame=0)) == \
+        ", worst at 0.39 m depth at the start of the window (surface 0.050 K)"
+    assert presets._depth_text(dict(rung, worst_frame=1)) == \
+        ", worst at 0.39 m depth at output frame 1 of the window (surface 0.050 K)"
+    with _ladders(broken(lambda r: r["ladder"][2].update(worst_frame=0))):
+        assert "measured 0.030 K worst over 4 start dates, worst at 0.39 m depth at the start of " \
+            "the window (surface 0.0040 K).\n" in presets.build("global_body", body="Moon").header
     # A surface-only check needs no depth fields.
     with _ladders(_with_check()):
         presets.build("global_body", body="Moon", choices={"resolution": 5})
@@ -808,36 +827,45 @@ def test_shipped_table():
 
 
 # Frozen copy of the measured numbers in ptm.spinup_ladders (the measurement record is not in
-# the repo): (level, dates, [(N, worst_max_K, worst_z_m, surface_max_K), ...]) per whole-column
-# ladder and resolution check, and the Moon's surface-only seasonal-window check ((N, worst_max_K)).
+# the repo): (level, dates, [(N, worst_max_K, worst_z_m, surface_max_K, worst_frame), ...]) per
+# whole-column ladder and resolution check (every node of the ground grid at every output frame),
+# and the Moon's surface-only seasonal-window check ((N, worst_max_K)).
 FROZEN = {
     "global_body/Moon": (3, ["2026-04-05T00:00:00", "2026-06-30T15:43:12", "2026-09-25T07:26:24",
                              "2026-12-20T23:09:36"],
-                         [(8, 3.732452392578125, 0.3879249297763219, 0.7249374389648438),
-                          (16, 1.245147705078125, 0.3879249297763219, 0.18862533569335938),
-                          (32, 0.1506805419921875, 0.3879249297763219, 0.01920318603515625),
-                          (64, 0.00360107421875, 0.4706301768531821, 0.00041961669921875)]),
+                         [(8, 4.221435546875, 0.3879249297763219, 0.7249374389648438, 0),
+                          (16, 1.4000396728515625, 0.3879249297763219, 0.18862533569335938, 0),
+                          (24, 0.422637939453125, 0.3879249297763219, 0.0462493896484375, 0),
+                          (32, 0.1696014404296875, 0.3879249297763219, 0.01920318603515625, 0),
+                          (64, 0.004058837890625, 0.3879249297763219, 0.00041961669921875, 0)]),
     "global_body/Europa": (4, ["2025-01-01T00:00:00", "2026-09-01T19:19:05",
                                "2026-12-16T20:04:47"],
-                           [(64, 0.30477142333984375, 0.42065988725116105, 0.278778076171875),
-                            (128, 0.054584503173828125, 0.5306181219400162,
-                             0.049816131591796875),
-                            (256, 0.041290283203125, 0.42065988725116105, 0.04079437255859375)]),
+                           [(64, 0.3232879638671875, 0.42065988725116105, 0.278778076171875, 0),
+                            (128, 0.0578765869140625, 0.42065988725116105,
+                             0.049816131591796875, 0),
+                            (256, 0.042102813720703125, 0.42065988725116105,
+                             0.04079437255859375, 0)]),
     "global_body/Mercury": (3, ["2026-01-01T00:00:00", "2026-02-14T00:00:00"],
-                            [(2, 0.398712158203125, 1.0020781390014508, 0.3724365234375),
-                             (3, 0.099609375, 1.0020781390014508, 0.0744781494140625),
-                             (4, 0.02490234375, 1.0020781390014508, 0.0184173583984375),
-                             (8, 0.0001068115234375, 1.1929501654779178, 7.62939453125e-05)]),
+                            [(2, 1.80560302734375, 1.0020781390014508, 0.3724365234375, 0),
+                             (3, 0.39697265625, 1.0020781390014508, 0.0744781494140625, 0),
+                             (4, 0.099273681640625, 1.0020781390014508, 0.0184173583984375, 0),
+                             (8, 0.000396728515625, 0.49308606839753927, 7.62939453125e-05, 3)]),
 }
 FROZEN_CHECKS = {
     "global_body/Moon": (5, ["2026-04-05T00:00:00", "2026-06-30T15:43:12", "2026-09-25T07:26:24",
                              "2026-12-20T23:09:36"],
-                         [(16, 1.3616180419921875, 0.3879249297763219, 0.4788017272949219),
-                          (32, 0.1488189697265625, 0.3879249297763219, 0.019378662109375)]),
+                         [(16, 1.5003814697265625, 0.3879249297763219, 0.47873687744140625, 0),
+                          (24, 0.421844482421875, 0.3879249297763219, 0.059268951416015625, 0),
+                          (32, 0.167633056640625, 0.3879249297763219, 0.019378662109375, 0)]),
     "global_body/Europa": (5, ["2026-09-01T19:19:05"],
-                           [(128, 0.1831207275390625, 0.42065988725116105, 0.17654037475585938)]),
+                           [(128, 0.200653076171875, 0.42065988725116105, 0.18500518798828125,
+                             0),
+                            (256, 0.009174346923828125, 0.42065988725116105,
+                             0.008464813232421875, 0)]),
     "global_body/Mercury": (4, ["2026-01-01T00:00:00"],
-                            [(4, 0.08587646484375, 1.0020781390014508, 0.0584716796875)]),
+                            [(4, 0.2608489990234375, 1.0020781390014508, 0.0584716796875, 0),
+                             (5, 0.08599853515625, 1.0020781390014508, 0.019287109375, 0),
+                             (8, 0.003082275390625, 1.0020781390014508, 0.00069427490234375, 0)]),
 }
 # Per (body, level) at the default criterion: the length written and whether the level is
 # tested over the whole column; None = refused (above the finest tested level, error grows).
@@ -846,7 +874,7 @@ SHIPPED_LEVELS = {
              5: (32.0, True), 6: None, 7: None},
     "Europa": {1: (128.0, False), 3: (128.0, False), 4: (128.0, True), 5: (128.0, True),
                6: None},
-    "Mercury": {1: (3.0, False), 2: (3.0, False), 3: (3.0, True), 4: (4.0, True), 5: None},
+    "Mercury": {1: (4.0, False), 2: (4.0, False), 3: (4.0, True), 4: (5.0, True), 5: None},
 }
 # The Moon's seasonal-window check: (window, duration_days, level, dates, rungs).
 FROZEN_MOON_SEASONAL = ("seasonal", 346.62, 3, ["2026-06-30T15:43:12"],
@@ -862,28 +890,42 @@ SURFACE_LADDERS = {
     "global_body/Mercury": {1: 1.8742218017578125, 2: 0.3724365234375, 4: 0.0184173583984375,
                             8: 7.62939453125e-05, 16: 1.52587890625e-05},
 }
+# The end-of-window whole-column ladders these replace (same runs, subsurface scored at the
+# last frame only): the every-frame error is at least as large at every common N.
+END_OF_WINDOW = {
+    "global_body/Moon": {8: 3.732452392578125, 16: 1.245147705078125, 32: 0.1506805419921875,
+                         64: 0.00360107421875},
+    "global_body/Europa": {64: 0.30477142333984375, 128: 0.054584503173828125,
+                           256: 0.041290283203125},
+    "global_body/Mercury": {2: 0.398712158203125, 3: 0.099609375, 4: 0.02490234375,
+                            8: 0.0001068115234375},
+}
 # Default 0.5 K criterion: (N, error at N) per body from the measured ladders.
-SHIPPED_N = {"Moon": (32.0, 0.1506805419921875), "Europa": (128.0, 0.054584503173828125),
-             "Mercury": (3.0, 0.099609375)}
+SHIPPED_N = {"Moon": (32.0, 0.1696014404296875), "Europa": (128.0, 0.0578765869140625),
+             "Mercury": (4.0, 0.099273681640625)}
 # The spin-up line of each shipped default header.
 SHIPPED_SPINUP_LINE = {
-    "Moon": "32 orbits, measured 0.15 K worst over 4 start dates, worst at 0.39 m depth "
-            "(surface 0.019 K).",
-    "Europa": "128 orbits, measured 0.055 K worst over 3 start dates, worst at 0.53 m depth "
-              "(surface 0.050 K).",
-    "Mercury": "3 solar days (thermal.equilibration_orbits counts day/night cycles), measured "
-               "0.10 K worst over 2 start dates, worst at 1.0 m depth (surface 0.074 K).",
+    "Moon": "32 orbits, measured 0.17 K worst over 4 start dates, worst at 0.39 m depth at the "
+            "start of the window (surface 0.019 K).",
+    "Europa": "128 orbits, measured 0.058 K worst over 3 start dates, worst at 0.42 m depth at "
+              "the start of the window (surface 0.050 K).",
+    "Mercury": "4 solar days (thermal.equilibration_orbits counts day/night cycles), measured "
+               "0.099 K worst over 2 start dates, worst at 1.0 m depth at the start of the "
+               "window (surface 0.018 K).",
 }
+# Start dates of the shipped default level, as its header line counts them.
+SHIPPED_LEVEL_DATES = {"Moon": "4 start dates", "Europa": "3 start dates",
+                       "Mercury": "2 start dates"}
 
 
 def _frozen(row):
-    keys = ("N", "worst_max_K", "worst_z_m", "surface_max_K")
+    keys = ("N", "worst_max_K", "worst_z_m", "surface_max_K", "worst_frame")
     return (row["resolution"], row["dates"],
             [tuple(r[k] for k in keys if k in r) for r in row["ladder"]])
 
 
 def test_shipped_ladders_are_the_measured_numbers():
-    """Every shipped number equals the frozen copy; default N Moon 32, Europa 128, Mercury 3."""
+    """Every shipped number equals the frozen copy; default N Moon 32, Europa 128, Mercury 4."""
     assert set(SHIPPED) == set(FROZEN), SHIPPED.keys()
     for key, frozen in FROZEN.items():
         row = SHIPPED[key]
@@ -892,10 +934,12 @@ def test_shipped_ladders_are_the_measured_numbers():
         n_dates = len(row["dates"])
         assert row["source"] == (
             "self-convergence against a validated longer spin-up, per-face max temperature error "
-            "over the whole column (surface over all frames, every subsurface node at the end of "
-            f"the window), worst over {n_dates} start dates ({', '.join(row['dates'])}); N "
-            "measured at fewer start dates left out; engine default albedo law"), row["source"]
-        assert " over the whole column at " in row["reference"], row["reference"]
+            "over the whole column (every node of the ground grid, the surface included) at "
+            f"every output frame of the diurnal window, worst over {n_dates} start dates "
+            f"({', '.join(row['dates'])}); N measured at fewer start dates left out; engine "
+            "default albedo law"), row["source"]
+        assert " at every output frame " in row["reference"] or \
+            "at every face, depth and output frame" in row["reference"], row["reference"]
         assert presets._BODY_ROWS[key.split("/")[1]]["start_time"] in row["dates"], key
         # Same runs, two metrics: the surface part is the earlier surface ladder.
         surface = SURFACE_LADDERS[key]
@@ -904,6 +948,13 @@ def test_shipped_ladders_are_the_measured_numbers():
         for rung in common:
             assert rung["surface_max_K"] == surface[rung["N"]], (key, rung)
             assert rung["worst_max_K"] >= rung["surface_max_K"], (key, rung)
+        # Same runs, subsurface scored at every frame instead of the last: never smaller, and
+        # larger wherever the error is above the float32 floor.
+        end = END_OF_WINDOW[key]
+        assert {r["N"] for r in row["ladder"]} >= set(end), key
+        for rung in row["ladder"]:
+            if rung["N"] in end:
+                assert rung["worst_max_K"] > end[rung["N"]], (key, rung)
     for key, frozen in FROZEN_CHECKS.items():
         checks = SHIPPED[key]["resolution_checks"]
         assert [_frozen(c) for c in checks] == [frozen], key
@@ -911,15 +962,20 @@ def test_shipped_ladders_are_the_measured_numbers():
         assert check["scope"] == "column" and check["incidence_angle_albedo"] is False, key
         assert set(check["dates"]) <= set(SHIPPED[key]["dates"]), key
         dates = check["dates"]
+        # Europa level 5's reference was not checked against a longer run (see below).
+        spinup = "a longer" if key == "global_body/Europa" else "a validated longer"
         assert check["source"].startswith(
-            "self-convergence against a longer spin-up, per-face max temperature error over the "
-            "whole column (surface over all frames, every subsurface node at the end of the "
-            f"window), worst over {len(dates)} start date"), check["source"]
+            f"self-convergence against {spinup} spin-up, per-face max temperature "
+            "error over the whole column (every node of the ground grid, the surface included) "
+            f"at every output frame of the diurnal window, worst over {len(dates)} start "
+            "date"), check["source"]
         assert f"({', '.join(dates)})" in check["source"], check["source"]
-    # A reference not checked against a longer run at its level says so.
-    for key in ("global_body/Europa", "global_body/Mercury"):
-        assert "not checked against a longer run at this level" in \
-            SHIPPED[key]["resolution_checks"][0]["reference"], key
+    # A reference not checked against a longer run at its level says so (Europa level 5);
+    # the others name the longer run that checked them.
+    assert "not checked against a longer run at this level" in \
+        SHIPPED["global_body/Europa"]["resolution_checks"][0]["reference"]
+    for key in ("global_body/Moon", "global_body/Mercury"):
+        assert "differs from it by at most" in SHIPPED[key]["resolution_checks"][0]["reference"]
     moon = SHIPPED["global_body/Moon"]
     assert [(c["window"], c["duration_days"]) + _frozen(c) for c in moon["window_checks"]] == \
         [FROZEN_MOON_SEASONAL]
@@ -942,33 +998,42 @@ def test_shipped_ladders_are_the_measured_numbers():
                                 + SHIPPED_SPINUP_LINE[body]), lines
             level = presets._BODY_ROWS[body]["resolution"]
             assert lines[2] == (f"Icosphere level {level}: tested (spin-up measured over the "
-                                f"whole column on this level)."), lines
+                                f"whole column on this level, at {SHIPPED_LEVEL_DATES[body]})."), \
+                lines
             assert lines[3] == SCOPE, lines
-        # The Europa plateau (N=256 0.041 K) bounds the criteria offered from below; the
+        # The Europa plateau (N=256 0.042 K) bounds the criteria offered from below; the
         # floor printed (rounded up) is accepted, and the step of unknown cause is stated.
-        note = ("The smallest criterion offered (0.083 K) rests on N=256, whose 0.041 K error is "
+        note = ("The smallest criterion offered (0.085 K) rests on N=256, whose 0.042 K error is "
                 "a single step of unknown cause between N=256 and the N=512 reference, seen at "
                 "the surface and at depth; N=1024 differs from N=512 by at most 7.6e-06 K.")
-        assert presets._k_up(2 * FROZEN["global_body/Europa"][2][-1][1]) == "0.083"
-        assert presets._k(FROZEN["global_body/Europa"][2][-1][1]) == "0.041"
-        msg = str(_raises(lambda: presets.spinup_orbits("global_body", "Europa", 0.082),
-                          "from 0.083 K up"))
+        assert presets._k_up(2 * FROZEN["global_body/Europa"][2][-1][1]) == "0.085"
+        assert presets._k(FROZEN["global_body/Europa"][2][-1][1]) == "0.042"
+        msg = str(_raises(lambda: presets.spinup_orbits("global_body", "Europa", 0.084),
+                          "from 0.085 K up"))
         assert msg.endswith("not extrapolated. " + note), msg
-        assert presets.spinup_orbits("global_body", "Europa", 0.083) == \
-            (256.0, 0.041290283203125)
+        assert presets.spinup_orbits("global_body", "Europa", 0.085) == \
+            (256.0, 0.042102813720703125)
         europa = _reasons(presets.build("global_body", body="Europa"))
         assert note in europa["thermal.equilibration_orbits"], europa
         moon = _reasons(presets.build("global_body", body="Moon"))
         assert "unknown cause" not in moon["thermal.equilibration_orbits"]
         # Shipped default reasons at 2 significant figures, with the depth of the worst node.
-        assert "N=32 measured 0.15 K worst over 4 start dates" in \
+        assert "N=32 measured 0.17 K worst over 4 start dates" in \
             moon["thermal.equilibration_orbits"]
-        assert "At N=32 the error is 0.15 K, worst at 0.39 m depth (surface 0.019 K)." in \
+        assert ("At N=32 the error is 0.17 K, worst at 0.39 m depth at the start of the window "
+                "(surface 0.019 K).") in moon["thermal.equilibration_orbits"]
+        assert "N=8 4.2 K, N=16 1.4 K, N=24 0.42 K, N=32 0.17 K, N=64 0.0041 K." in \
             moon["thermal.equilibration_orbits"]
-        assert "N=128 measured 0.055 K worst over 3 start dates" in \
+        assert "N=128 measured 0.058 K worst over 3 start dates" in \
             europa["thermal.equilibration_orbits"]
-        assert "At N=128 the error is 0.055 K, worst at 0.53 m depth (surface 0.050 K)." in \
-            europa["thermal.equilibration_orbits"]
+        assert ("At N=128 the error is 0.058 K, worst at 0.42 m depth at the start of the window "
+                "(surface 0.050 K).") in europa["thermal.equilibration_orbits"]
+        mercury = _reasons(presets.build("global_body", body="Mercury"))
+        assert ("At N=4 the error is 0.099 K, worst at 1.0 m depth at the start of the window "
+                "(surface 0.018 K).") in mercury["thermal.equilibration_orbits"]
+        # Mercury N=8: the worst is at output frame 3, and the text says so.
+        assert presets._depth_text(SHIPPED["global_body/Mercury"]["ladder"][-1]) == \
+            ", worst at 0.49 m depth at output frame 3 of the window (surface 7.6e-05 K)"
 
 
 def test_shipped_level_outcomes():
@@ -992,18 +1057,27 @@ def test_shipped_level_outcomes():
         # The refusals quote the measured growth.
         msg = str(_raises(lambda: presets.build("global_body", body="Moon",
                                                 choices={"resolution": 6})))
-        assert "(N=16, over the whole column: 1.2 K at level 3, 1.4 K at level 5)" in msg, msg
+        assert "(N=16, over the whole column: 1.4 K at level 3, 1.5 K at level 5)" in msg, msg
         msg = str(_raises(lambda: presets.build("global_body", body="Europa",
                                                 choices={"resolution": 6})))
-        assert "(N=128, over the whole column: 0.055 K at level 4, 0.18 K at level 5)" in msg, msg
+        assert "(N=128, over the whole column: 0.058 K at level 4, 0.20 K at level 5)" in msg, msg
         msg = str(_raises(lambda: presets.build("global_body", body="Mercury",
                                                 choices={"resolution": 5})))
-        assert "(N=4, over the whole column: 0.025 K at level 3, 0.086 K at level 4)" in msg, msg
-        # Mercury level 4: the level-4 check's N=4 is written, a lower bound from 1 date.
+        assert "(N=4, over the whole column: 0.099 K at level 3, 0.26 K at level 4)" in msg, msg
+        # Mercury level 4: tested at 1 start date; the level-4 check's N=5 is written (N=4 fails
+        # there, 0.26 K > 0.25 K), a lower bound from 1 date.
         four = presets.build("global_body", body="Mercury", choices={"resolution": 4})
-        assert ("4 solar days (thermal.equilibration_orbits counts day/night cycles), a lower "
+        assert ("5 solar days (thermal.equilibration_orbits counts day/night cycles), a lower "
                 "bound from 1 start date at level 4 over the whole column (measured 0.086 K "
-                "there; the level-3 ladder gives N=3).") in four.header, four.header
+                "there; the level-3 ladder gives N=4).") in four.header, four.header
+        assert ("Icosphere level 4: tested (spin-up measured over the whole column on this "
+                "level, at 1 start date).") in four.header.split("\n"), four.header
+        europa5 = presets.build("global_body", body="Europa", choices={"resolution": 5})
+        assert ("Icosphere level 5: tested (spin-up measured over the whole column on this "
+                "level, at 1 start date).") in europa5.header.split("\n"), europa5.header
+        moon5 = presets.build("global_body", body="Moon", choices={"resolution": 5})
+        assert ("Icosphere level 5: tested (spin-up measured over the whole column on this "
+                "level, at 4 start dates).") in moon5.header.split("\n"), moon5.header
 
 
 # Moon level 3, start 2026-04-05 alone (one date of the measured ladder): N=8 is worse than N=4.
@@ -1097,7 +1171,7 @@ def test_resolution_check_sets_a_lower_bound_at_its_level():
                 "date at level 5 over the whole column (measured 0.012 K there; the level-3 "
                 "ladder gives N=32).\n") in five.header, five.header
         assert "\nIcosphere level 5: tested (spin-up measured over the whole column on this " \
-            "level).\n" in five.header, five.header
+            "level, at 1 start date).\n" in five.header, five.header
         # Level 6: above the finest tested level, and the error grows with level: refused.
         _raises(lambda: presets.build("global_body", body="Moon", choices={"resolution": 6}),
                 "Icosphere level 6 is above level 5", "Choose level 5 or lower")
@@ -1170,7 +1244,7 @@ def test_level_status_tested_untested_refused():
     with _ladders(PLACEHOLDER):
         moon = presets.build("global_body", body="Moon")
         assert ("\nIcosphere level 3: tested (spin-up measured over the whole column on this "
-                "level).\n") in moon.header and moon.issues == [], moon.header
+                "level, at 4 start dates).\n") in moon.header and moon.issues == [], moon.header
         # A coarser level is not tested either: marked and warned, but built.
         one = presets.build("global_body", body="Moon", choices={"resolution": 1})
         assert one.config["thermal"]["equilibration_orbits"] == 32.0
@@ -1192,7 +1266,17 @@ def test_level_status_tested_untested_refused():
     with _ladders(_with_check()):
         five = presets.build("global_body", body="Moon", choices={"resolution": 5})
         assert ("\nIcosphere level 5: tested (spin-up measured over the whole column on this "
-                "level).\n") in five.header, five.header
+                "level, at 1 start date).\n") in five.header, five.header
+        # A surface-only check at more start dates on the same level does not raise the count
+        # of start dates the level was tested over the column at.
+        table = _with_check()
+        table["global_body/Moon"]["resolution_checks"].append(dict(
+            copy.deepcopy(CHECK5), scope="surface", ladder=SURFACE5,
+            dates=list(PLACEHOLDER["global_body/Moon"]["dates"])))
+        with _ladders(table):
+            both = presets.build("global_body", body="Moon", choices={"resolution": 5})
+            assert ("\nIcosphere level 5: tested (spin-up measured over the whole column on this "
+                    "level, at 1 start date).\n") in both.header, both.header
         message = _issues(five, "mesh.resolution")[0].message
         assert "NOT TESTED" not in message and message.endswith("N=64 is written."), message
         assert "At level 5 the spin-up was measured over the whole column, at 1 start date " \
@@ -1280,21 +1364,22 @@ def test_spinup_length_unit_per_body():
     with _ladders(SHIPPED):
         mercury = presets.build("global_body", body="Mercury")
         assert (f"(per-face maximum temperature error over the whole column, surface and "
-                f"subsurface): 3 {unit}, measured 0.10 K worst over 2 start dates, worst at 1.0 "
-                f"m depth (surface 0.074 K).\n") in mercury.header, mercury.header
+                f"subsurface): 4 {unit}, measured 0.099 K worst over 2 start dates, worst at 1.0 "
+                f"m depth at the start of the window (surface 0.018 K).\n") in mercury.header, \
+            mercury.header
         finer = presets.build("global_body", body="Mercury", choices={"resolution": 4})
         message = _issues(finer, "mesh.resolution")[0].message
-        assert message.startswith(f"The spin-up length, 3 {unit}, was measured on icosphere "
+        assert message.startswith(f"The spin-up length, 4 {unit}, was measured on icosphere "
                                   "level 3"), message
         msg = str(_raises(lambda: presets.spinup_orbits("global_body", "Mercury", 1e-5)))
-        assert f"measured only from N=2 to 8 {unit}, 0.40 to 0.00011 K worst over 2 start " \
-            "dates, so criteria from 0.00022 K up are offered" in msg, msg
+        assert f"measured only from N=2 to 8 {unit}, 1.8 to 0.00040 K worst over 2 start " \
+            "dates, so criteria from 0.00080 K up are offered" in msg, msg
         # Nowhere does Mercury's text call its spin-up orbits (only the key name has the word).
         for text in (mercury.header, message, msg,
                      _reasons(mercury)["thermal.equilibration_orbits"]):
             assert "orbit" not in text.replace("equilibration_orbits", ""), text
-        assert "32 orbits, measured 0.15 K" in presets.build("global_body", body="Moon").header
-        assert "128 orbits, measured 0.055 K" in \
+        assert "32 orbits, measured 0.17 K" in presets.build("global_body", body="Moon").header
+        assert "128 orbits, measured 0.058 K" in \
             presets.build("global_body", body="Europa").header
     for body in IMPLEMENTED_BODIES:
         if body not in presets._SYNCHRONOUS:
@@ -1372,13 +1457,13 @@ def test_window_check_sets_a_lower_bound_over_its_window():
         seasonal = presets.build("global_body", body="Moon", window="seasonal")
         assert seasonal.config["thermal"]["equilibration_orbits"] == 32.0
         assert seasonal.issues == [], seasonal.issues
-        assert ("measured 0.15 K worst over 4 start dates, worst at 0.39 m depth (surface "
-                "0.019 K).\n" + checked + "\nIcosphere level 3: tested") in seasonal.header, \
-            seasonal.header
+        assert ("measured 0.17 K worst over 4 start dates, worst at 0.39 m depth at the start "
+                "of the window (surface 0.019 K).\n" + checked + "\nIcosphere level 3: tested") \
+            in seasonal.header, seasonal.header
         reason = _reasons(seasonal)[key]
-        assert ("N=64 0.0036 K. At N=32 the error is 0.15 K, worst at 0.39 m depth (surface "
-                "0.019 K). " + checked + detail + " The accuracy criterion covers") in reason, \
-            reason
+        assert ("N=64 0.0041 K. At N=32 the error is 0.17 K, worst at 0.39 m depth at the start "
+                "of the window (surface 0.019 K). " + checked + detail +
+                " The accuracy criterion covers") in reason, reason
         # The seasonal check is surface only: nothing claims the column over that window.
         assert "seasonal window over the whole column" not in seasonal.header
         # The diurnal window is the ladder's own: no window sentence.
@@ -1413,7 +1498,7 @@ def test_window_check_sets_a_lower_bound_over_its_window():
         # Loose criterion: the check's shortest settled rung (N=8, 0.36 K) is quoted.
         loose = presets.build("global_body", body="Moon", window="seasonal",
                               choices={"spinup_accuracy_K": 1.5})
-        assert loose.config["thermal"]["equilibration_orbits"] == 32.0     # the ladder's
+        assert loose.config["thermal"]["equilibration_orbits"] == 24.0     # the ladder's
         assert "(N=8: 0.36 K)." in loose.header, loose.header
         # Level 5: both checks are quoted.
         five = presets.build("global_body", body="Moon", window="seasonal",
@@ -1432,7 +1517,7 @@ def test_window_check_sets_a_lower_bound_over_its_window():
                 "on the surface only (measured 0.010 K there; the level-3 ladder gives N=32).\n") \
             in seasonal.header, seasonal.header
         assert _reasons(seasonal)[key].startswith(
-            "0.5 K requested; N=64, the larger of N=32 from the ladder (0.15 K worst over 4 "
+            "0.5 K requested; N=64, the larger of N=32 from the ladder (0.17 K worst over 4 "
             "start dates, 2x margin) and N=64 from the seasonal-window check, a lower bound "
             "from 1 start date. "), _reasons(seasonal)[key]
         assert presets.build("global_body", body="Moon").config["thermal"][
